@@ -1,0 +1,39 @@
+[package]
+name = "anti-switch-cli"
+version = "0.1.4"
+edition = "2021"
+rust-version = "1.91"
+description = "Antigravity CLI 与桌面客户端的终端账号管理工具"
+repository = "https://github.com/slayerwalt/anti-switch-tui"
+license = "MIT-0"
+
+[lib]
+name = "anti_switch_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "anti-switch"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+crossterm = "0.29"
+dirs = "5"
+fs2 = "0.4"
+http = "1"
+libc = "0.2"
+ratatui = "0.30"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "socks"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+unicode-width = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

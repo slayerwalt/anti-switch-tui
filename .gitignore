@@ -1,0 +1,33 @@
+# 构建、工具链缓存和本地交付物
+/target/
+/temp/
+/.cargo/
+/bin/
+__pycache__/
+
+# 本地实施约定、设计草稿和验收记录
+/AGENTS.md
+/ROADMAP.md
+/docs/ARCHITECTURE.md
+/docs/ACCEPTANCE.md
+/.agents/
+/.codex/
+/.aws/
+
+# 本地配置、账号、代理凭据与切换备份
+.env
+.env.*
+.gemini/
+accounts.json
+proxy.json
+backups/
+state.vscdb
+state.vscdb-*
+jetski-standalone-oauth-token
+antigravity-oauth-token
+oauth_creds.json
+google_accounts.json
+client_secret_*.json
+tokens.txt
+refresh-tokens.txt
+one-refresh-token.txt
