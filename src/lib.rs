@@ -9,6 +9,7 @@ pub mod service;
 pub mod store;
 pub mod switcher;
 pub mod tui;
+pub mod update;
 pub mod weekly;
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ use std::{
 use anti_switch_cli::{
     model::{AppConfig, DesktopMode, KeyringMode, SwitchOptions, SwitchReport, Target},
     service::Service,
+    update,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -67,6 +68,11 @@ struct Args {
 enum Command {
     #[command(about = "打开终端交互界面")]
     Tui,
+    #[command(about = "从 GitHub Release 检查并更新当前程序")]
+    Update {
+        #[arg(long, help = "只检查最新稳定版")]
+        check: bool,
+    },
     #[command(about = "列出已保存的账号，不显示 Token")]
     List {
         #[arg(long)]
@@ -224,6 +230,10 @@ fn run() -> Result<()> {
     let args = Args::parse();
     let service = Service::new(config(&args)?);
     match args.command {
+        Some(Command::Update { check }) => {
+            println!("{}", update::run(check)?);
+            Ok(())
+        }
         None | Some(Command::Tui) => {
             anyhow::ensure!(
                 std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),

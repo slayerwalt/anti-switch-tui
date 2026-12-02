@@ -1,0 +1,70 @@
+name: 发布 Linux x86_64 版本
+
+on:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      CARGO_HOME: ${{ github.workspace }}/temp/cargo
+      RUSTUP_HOME: ${{ github.workspace }}/temp/rustup
+      CARGO_TARGET_DIR: ${{ github.workspace }}/temp/target
+      TMPDIR: ${{ github.workspace }}/temp/tmp
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: 准备构建环境
+        run: |
+          mkdir -p "$TMPDIR"
+          sudo apt-get update -q
+          sudo apt-get install -y musl-tools zsh fish
+          rustup target add x86_64-unknown-linux-musl
+      - name: 检查并测试
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --all-targets --locked
+          bash tests/install.sh
+      - name: 构建和验证发行包
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo build --locked --release --target x86_64-unknown-linux-musl
+          binary="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/anti-switch"
+          python3 tests/pty_smoke.py "$binary"
+          python3 scripts/package_release.py "$GITHUB_REF_NAME" "$binary"
+          package="anti-switch-$GITHUB_REF_NAME-linux-x86_64"
+          mkdir -p "$TMPDIR/unpack"
+          tar -xzf "temp/releases/$package.tar.gz" -C "$TMPDIR/unpack"
+          ANTI_SWITCH_INSTALL_DIR="$TMPDIR/bin" ANTI_SWITCH_PROFILE="$TMPDIR/profile" bash "$TMPDIR/unpack/$package/install.sh"
+          "$TMPDIR/bin/anti-switch" update --help
+      - name: 发布程序与安装脚本
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          archive="temp/releases/anti-switch-$tag-linux-x86_64.tar.gz"
+          if ! release=$(gh release view "$tag" --json isDraft,assets); then
+            gh release create "$tag" --draft --verify-tag --generate-notes --title "anti-switch $tag"
+            release='{"isDraft":true}'
+          fi
+          if jq -e '.isDraft' <<< "$release" > /dev/null; then
+            gh release upload "$tag" "$archive" temp/releases/install.sh --clobber
+            gh release edit "$tag" --draft=false
+          else
+            for asset in "$archive" temp/releases/install.sh; do
+              if ! jq -e --arg name "${asset##*/}" 'any(.assets[]; .name == $name)' <<< "$release" > /dev/null; then
+                gh release upload "$tag" "$asset"
+              fi
+            done
+          fi

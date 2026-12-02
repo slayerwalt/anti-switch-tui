@@ -123,6 +123,22 @@ fn native(name: &str, expires: i64) -> Value {
 fn read(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
+
+#[test]
+fn update_help_and_failed_version_check_do_not_create_an_account_store() {
+    let f = Fixture::new();
+    let help = String::from_utf8(f.ok(&["update", "--help"]).stdout).unwrap();
+    assert!(help.contains("--check") && help.contains("最新稳定版"));
+    let output = f
+        .command(&["update", "--check"])
+        .env("https_proxy", "http://127.0.0.1:0")
+        .env("no_proxy", "")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("GitHub"));
+    assert!(!f.path("store").exists());
+}
 fn output_json(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
