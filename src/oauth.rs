@@ -18,15 +18,6 @@ const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const MAX_REPLY_BYTES: u64 = 1024 * 1024;
 const REFRESH_SKEW: i64 = 300;
 
-// Public installed-app OAuth identifiers used by Antigravity. These are client
-// identifiers, not user credentials. Compatibility reference:
-// Antigravity-Manager v5.0.4/src-tauri/src/modules/oauth.rs.
-const STANDARD_ID: &str =
-    "";
-const STANDARD_SECRET: &str = "";
-const GCP_ID: &str = "";
-const GCP_SECRET: &str = "";
-
 struct ClientConfig {
     id: String,
     secret: String,
@@ -42,43 +33,63 @@ fn env_text(name: &str) -> Result<Option<String>> {
     }
 }
 
-fn choose_client(
-    credential: &Credential,
-    custom_id: Option<String>,
-    custom_secret: Option<String>,
-) -> Result<ClientConfig> {
-    match (custom_id, custom_secret) {
-        (Some(id), Some(secret)) => {
-            if id.chars().any(char::is_control) || secret.chars().any(char::is_control) {
-                bail!("OAuth 客户端配置包含控制字符。");
+const OAUTH_CLIENTS: [(&str, &str, &str); 2] = [
+    (
+        "custom",
+        "ANTI_SWITCH_OAUTH_CLIENT_ID",
+        "ANTI_SWITCH_OAUTH_CLIENT_SECRET",
+    ),
+    (
+        "antigravity_gcp",
+        "ANTI_SWITCH_OAUTH_GCP_CLIENT_ID",
+        "ANTI_SWITCH_OAUTH_GCP_CLIENT_SECRET",
+    ),
+];
+
+fn local_clients(read: impl Fn(&str) -> Result<Option<String>>) -> Result<Vec<ClientConfig>> {
+    let mut clients = Vec::new();
+    for (key, id_var, secret_var) in OAUTH_CLIENTS {
+        match (read(id_var)?, read(secret_var)?) {
+            (None, None) => {}
+            (Some(id), Some(secret)) => {
+                if id.chars().any(char::is_control) || secret.chars().any(char::is_control) {
+                    bail!("OAuth 客户端配置包含控制字符。");
+                }
+                clients.push(ClientConfig {
+                    id,
+                    secret,
+                    key: key.into(),
+                });
             }
-            return Ok(ClientConfig {
-                id,
-                secret,
-                key: "custom".into(),
-            });
+            _ => bail!("请同时设置 {id_var} 和 {secret_var}。"),
         }
-        (None, None) => {}
-        _ => bail!("请同时设置 ANTI_SWITCH_OAUTH_CLIENT_ID 和 ANTI_SWITCH_OAUTH_CLIENT_SECRET。"),
     }
-    let preferred = credential
-        .oauth_client_key
-        .as_deref()
-        .filter(|key| !key.is_empty());
-    let (id, secret, key) = match preferred {
-        Some("antigravity_gcp") => (GCP_ID, GCP_SECRET, "antigravity_gcp"),
-        Some("antigravity_personal" | "antigravity_enterprise") => {
-            (STANDARD_ID, STANDARD_SECRET, "antigravity_enterprise")
+    if clients.is_empty() {
+        bail!("请先在本机配置与刷新令牌匹配的 ANTI_SWITCH_OAUTH_CLIENT_ID 和 ANTI_SWITCH_OAUTH_CLIENT_SECRET。GCP 账号可使用 README 中的 GCP 专用变量。");
+    }
+    Ok(clients)
+}
+
+fn choose_client<'a>(
+    credential: &Credential,
+    clients: &'a [ClientConfig],
+) -> Result<&'a ClientConfig> {
+    if credential.is_gcp_tos || credential.oauth_client_key.as_deref() == Some("antigravity_gcp") {
+        if let Some(gcp) = clients
+            .iter()
+            .find(|client| client.key == "antigravity_gcp")
+        {
+            return Ok(gcp);
         }
-        None if credential.is_gcp_tos => (GCP_ID, GCP_SECRET, "antigravity_gcp"),
-        None => (STANDARD_ID, STANDARD_SECRET, "antigravity_enterprise"),
-        Some(_) => bail!("此账号使用自定义 OAuth 客户端，请设置 ANTI_SWITCH_OAUTH_CLIENT_ID 和 ANTI_SWITCH_OAUTH_CLIENT_SECRET。"),
-    };
-    Ok(ClientConfig {
-        id: id.into(),
-        secret: secret.into(),
-        key: key.into(),
-    })
+    }
+    clients
+        .iter()
+        .find(|client| client.key == "custom")
+        .ok_or_else(|| {
+            anyhow!(
+                "此账号需要匹配的 ANTI_SWITCH_OAUTH_CLIENT_ID 和 ANTI_SWITCH_OAUTH_CLIENT_SECRET。"
+            )
+        })
 }
 
 fn needs_refresh_at(credential: &Credential, now: i64) -> bool {
@@ -284,13 +295,11 @@ pub(crate) fn refresh_if_needed_with_proxy(
     if offline {
         bail!("账号 Token 已过期或即将过期；离线模式无法刷新，请联网重试。");
     }
-    let client = choose_client(
-        credential,
-        env_text("ANTI_SWITCH_OAUTH_CLIENT_ID")?,
-        env_text("ANTI_SWITCH_OAUTH_CLIENT_SECRET")?,
-    )?;
-    let transport = GoogleTransport::new(&proxy()?)?;
-    refresh_at(credential, offline, now, &client, &transport)
+    let proxy = proxy()?;
+    let clients = local_clients(env_text)?;
+    let client = choose_client(credential, &clients)?;
+    let transport = GoogleTransport::new(&proxy)?;
+    refresh_at(credential, offline, now, client, &transport)
 }
 
 fn import_seed(refresh_token: String) -> Credential {
@@ -305,26 +314,6 @@ fn import_seed(refresh_token: String) -> Credential {
         project_id: None,
         is_gcp_tos: false,
     }
-}
-
-fn import_clients(
-    custom_id: Option<String>,
-    custom_secret: Option<String>,
-) -> Result<Vec<ClientConfig>> {
-    let seed = import_seed("1//client_selection_placeholder".into());
-    let first = choose_client(&seed, custom_id, custom_secret)?;
-    // An explicit override is authoritative; do not silently try another client.
-    if first.key == "custom" {
-        return Ok(vec![first]);
-    }
-    Ok(vec![
-        first,
-        ClientConfig {
-            id: GCP_ID.into(),
-            secret: GCP_SECRET.into(),
-            key: "antigravity_gcp".into(),
-        },
-    ])
 }
 
 fn normalized_refresh_token(input: &str) -> Result<String> {
@@ -344,7 +333,7 @@ fn can_try_next_import_client(reply: &HttpReply) -> bool {
     }
     let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
     // Google may report invalid_grant when the token belongs to the other
-    // installed-app OAuth client. Retry at most the other known public client.
+    // installed-app OAuth client. Retry only another locally configured client.
     matches!(
         body.get("error").and_then(Value::as_str),
         Some("invalid_client" | "unauthorized_client" | "invalid_grant")
@@ -427,10 +416,7 @@ pub(crate) fn validate_refresh_token_with_proxy(
     proxy: &RequestProxy,
 ) -> Result<Credential> {
     let normalized = normalized_refresh_token(rt)?;
-    let clients = import_clients(
-        env_text("ANTI_SWITCH_OAUTH_CLIENT_ID")?,
-        env_text("ANTI_SWITCH_OAUTH_CLIENT_SECRET")?,
-    )?;
+    let clients = local_clients(env_text)?;
     let transport = GoogleTransport::new(proxy)?;
     validate_refresh_token_at(&normalized, Utc::now().timestamp(), &clients, &transport)
 }
@@ -583,19 +569,62 @@ mod tests {
         assert!(refresh_at(&sample(1), false, 1_000, &config(), &fake).is_err());
     }
 
+    fn fixture_clients(generic: bool, gcp: bool) -> Vec<ClientConfig> {
+        local_clients(|name| {
+            let enabled = if name.contains("_GCP_") { gcp } else { generic };
+            Ok(enabled.then(|| format!("fixture-{name}")))
+        })
+        .unwrap()
+    }
+
     #[test]
-    fn client_selection_requires_a_complete_custom_pair() {
-        let credential = sample(1);
-        assert!(choose_client(&credential, Some("id".into()), None).is_err());
-        let mut custom = credential.clone();
-        custom.oauth_client_key = Some("unknown-client".into());
-        assert!(choose_client(&custom, None, None).is_err());
-        let standard = choose_client(&credential, None, None).unwrap();
-        assert_eq!(standard.id, STANDARD_ID);
-        custom.oauth_client_key = Some("antigravity_gcp".into());
-        assert_eq!(choose_client(&custom, None, None).unwrap().id, GCP_ID);
-        let configured = choose_client(&custom, Some("id".into()), Some("secret".into())).unwrap();
-        assert_eq!(configured.key, "custom");
+    fn requires_a_complete_local_pair_without_disclosing_values() {
+        assert!(local_clients(|_| Ok(None)).is_err());
+        for (_, id, secret) in OAUTH_CLIENTS {
+            for var in [id, secret] {
+                let error =
+                    local_clients(|name| Ok((name == var).then(|| "private-marker".into())))
+                        .err()
+                        .unwrap()
+                        .to_string();
+                assert!(error.contains(id) && error.contains(secret));
+                assert!(!error.contains("private-marker"));
+            }
+        }
+        assert!(local_clients(|_| Ok(Some("invalid\rvalue".into()))).is_err());
+    }
+
+    #[test]
+    fn selects_locally_configured_clients_for_existing_accounts() {
+        let both = fixture_clients(true, true);
+        let mut credential = sample(1);
+        for key in [
+            None,
+            Some("antigravity_personal"),
+            Some("antigravity_enterprise"),
+            Some("custom"),
+        ] {
+            credential.oauth_client_key = key.map(str::to_owned);
+            assert_eq!(choose_client(&credential, &both).unwrap().key, "custom");
+            assert!(choose_client(&credential, &fixture_clients(false, true)).is_err());
+        }
+        credential.oauth_client_key = Some("antigravity_gcp".into());
+        assert_eq!(
+            choose_client(&credential, &both).unwrap().key,
+            "antigravity_gcp"
+        );
+        assert_eq!(
+            choose_client(&credential, &fixture_clients(true, false))
+                .unwrap()
+                .key,
+            "custom"
+        );
+        credential.oauth_client_key = None;
+        credential.is_gcp_tos = true;
+        assert_eq!(
+            choose_client(&credential, &both).unwrap().key,
+            "antigravity_gcp"
+        );
     }
 
     #[test]
@@ -739,7 +768,7 @@ mod tests {
 
     #[test]
     fn rt_import_tries_gcp_only_for_known_client_mismatch() {
-        let clients = import_clients(None, None).unwrap();
+        let clients = fixture_clients(true, true);
         let fake = RtImportTransport::new(
             json!({"access_token":"fixture-gcp-access","expires_in":3600}),
             json!({"email":"user@example.test"}),
@@ -751,10 +780,7 @@ mod tests {
         });
         let credential =
             validate_refresh_token_at("1//fixture_gcp", 1_000, &clients, &fake).unwrap();
-        assert_eq!(
-            *fake.clients.borrow(),
-            vec!["antigravity_enterprise", "antigravity_gcp"]
-        );
+        assert_eq!(*fake.clients.borrow(), vec!["custom", "antigravity_gcp"]);
         assert_eq!(
             credential.oauth_client_key.as_deref(),
             Some("antigravity_gcp")
@@ -773,11 +799,9 @@ mod tests {
 
     #[test]
     fn rt_import_override_does_not_fallback_and_bad_input_makes_no_request() {
-        let clients =
-            import_clients(Some("fixture-id".into()), Some("fixture-secret".into())).unwrap();
+        let clients = fixture_clients(true, false);
         assert_eq!(clients.len(), 1);
         assert_eq!(clients[0].key, "custom");
-        assert!(import_clients(Some("fixture-id".into()), None).is_err());
         let mut fake = RtImportTransport::new(json!({"error":"invalid_client"}), json!({}));
         fake.responses.get_mut().front_mut().unwrap().status = 400;
         assert!(

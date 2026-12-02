@@ -27,6 +27,20 @@ anti-switch update           # 有新版时下载并替换当前程序
 
 ## 使用
 
+### 首次导入或刷新账号前配置 OAuth
+
+在启动 `anti-switch` 的终端中，设置与该刷新令牌原授权匹配的 OAuth 客户端参数。Bash 用户可以输入以下命令，在提示符处填写自己的值。
+
+```bash
+read -rp 'OAuth 客户端 ID：' ANTI_SWITCH_OAUTH_CLIENT_ID
+read -rsp 'OAuth 客户端密钥：' ANTI_SWITCH_OAUTH_CLIENT_SECRET && echo
+export ANTI_SWITCH_OAUTH_CLIENT_ID ANTI_SWITCH_OAUTH_CLIENT_SECRET
+```
+
+使用 GCP / Vertex AI 客户端授权的账号时，可将上面两个变量名分别换成 `ANTI_SWITCH_OAUTH_GCP_CLIENT_ID` 和 `ANTI_SWITCH_OAUTH_GCP_CLIENT_SECRET`。同一终端可以同时配置两组。换用新的 OAuth 客户端时，需要使用该客户端重新授权取得的刷新令牌。查看缓存和更新程序可以直接运行。
+
+### 切换账号
+
 运行 `anti-switch` 打开账号列表。
 
 1. 按 `[` 或 `]` 选择 CLI、桌面客户端或两者，默认为 CLI。

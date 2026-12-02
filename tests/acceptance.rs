@@ -31,6 +31,10 @@ impl Fixture {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_anti-switch"));
         command
+            .env_remove("ANTI_SWITCH_OAUTH_CLIENT_ID")
+            .env_remove("ANTI_SWITCH_OAUTH_CLIENT_SECRET")
+            .env_remove("ANTI_SWITCH_OAUTH_GCP_CLIENT_ID")
+            .env_remove("ANTI_SWITCH_OAUTH_GCP_CLIENT_SECRET")
             .env("HTTPS_PROXY", "http://127.0.0.1:0")
             .env("NO_PROXY", "")
             .env_remove("REQUEST_METHOD")
@@ -122,6 +126,17 @@ fn native(name: &str, expires: i64) -> Value {
 
 fn read(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn missing_local_oauth_configuration_is_reported_before_import() {
+    let f = Fixture::new();
+    let output = f.import_rt("1//synthetic-oauth-fixture", &[]);
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stdout);
+    assert!(message.contains("ANTI_SWITCH_OAUTH_CLIENT_ID"));
+    assert!(!message.contains("synthetic-oauth-fixture"));
+    assert!(!f.path("store/accounts.json").exists());
 }
 
 #[test]
