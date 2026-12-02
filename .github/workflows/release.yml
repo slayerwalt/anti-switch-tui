@@ -2,18 +2,56 @@ name: 发布 Linux x86_64 版本
 
 on:
   push:
+    branches: [main]
     tags: ['v*']
-
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已存在的稳定版标签
+        required: true
+        type: string
 
 jobs:
+  target:
+    if: >-
+      github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' ||
+      startsWith(github.event.head_commit.message, 'release: v')
+    runs-on: ubuntu-24.04
+    permissions: {}
+    outputs:
+      tag: ${{ steps.select.outputs.tag }}
+    steps:
+      - name: 确认发行标签
+        id: select
+        shell: bash
+        env:
+          MANUAL_TAG: ${{ inputs.tag }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            tag=$MANUAL_TAG
+          elif [[ $GITHUB_REF_TYPE == tag ]]; then
+            tag=$GITHUB_REF_NAME
+          else
+            subject=${COMMIT_MESSAGE%%$'\n'*}
+            tag=${subject#release: }
+          fi
+          if [[ ! $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo '需要 v主版本.次版本.修订号 格式的标签。' >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
   release:
+    needs: target
+    concurrency:
+      group: release-${{ needs.target.outputs.tag }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
+      RELEASE_TAG: ${{ needs.target.outputs.tag }}
       CARGO_HOME: ${{ github.workspace }}/temp/cargo
       RUSTUP_HOME: ${{ github.workspace }}/temp/rustup
       CARGO_TARGET_DIR: ${{ github.workspace }}/temp/target
@@ -21,6 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: refs/tags/${{ needs.target.outputs.tag }}
           persist-credentials: false
       - name: 准备构建环境
         run: |
@@ -42,8 +81,8 @@ jobs:
           cargo build --locked --release --target x86_64-unknown-linux-musl
           binary="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/anti-switch"
           python3 tests/pty_smoke.py "$binary"
-          python3 scripts/package_release.py "$GITHUB_REF_NAME" "$binary"
-          package="anti-switch-$GITHUB_REF_NAME-linux-x86_64"
+          python3 scripts/package_release.py "$RELEASE_TAG" "$binary"
+          package="anti-switch-$RELEASE_TAG-linux-x86_64"
           mkdir -p "$TMPDIR/unpack"
           tar -xzf "temp/releases/$package.tar.gz" -C "$TMPDIR/unpack"
           ANTI_SWITCH_INSTALL_DIR="$TMPDIR/bin" ANTI_SWITCH_PROFILE="$TMPDIR/profile" bash "$TMPDIR/unpack/$package/install.sh"
@@ -52,7 +91,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_TAG"
           archive="temp/releases/anti-switch-$tag-linux-x86_64.tar.gz"
           if ! release=$(gh release view "$tag" --json isDraft,assets); then
             gh release create "$tag" --draft --verify-tag --generate-notes --title "anti-switch $tag"
