@@ -123,6 +123,11 @@ impl ModelQuota {
 pub struct QuotaBucket {
     pub id: String,
     pub window: String,
+    pub disabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weekly_estimate: Option<crate::weekly::WeeklyEstimate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weekly_pending: Option<crate::weekly::WeeklyPending>,
     #[serde(
         serialize_with = "serialize_fraction",
         deserialize_with = "deserialize_fraction"
@@ -130,11 +135,65 @@ pub struct QuotaBucket {
     pub remaining_fraction: Option<f64>,
     pub reset_time: Option<String>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuotaWindow {
+    FiveHours,
+    Weekly,
+}
+
+impl QuotaWindow {
+    pub(crate) fn from_label(name: &str) -> Option<Self> {
+        let name = name.trim().to_ascii_lowercase();
+        match name
+            .strip_prefix("quota_window_")
+            .or_else(|| name.strip_prefix("window_"))
+            .unwrap_or(&name)
+        {
+            "5h" | "5_hour" | "5_hours" | "five_hour" | "five_hours" | "5 hours" => {
+                Some(Self::FiveHours)
+            }
+            "weekly" | "week" | "7d" | "7_days" | "7 days" => Some(Self::Weekly),
+            _ => None,
+        }
+    }
+}
+
+impl QuotaBucket {
+    pub(crate) fn period(&self) -> Option<QuotaWindow> {
+        let declared = QuotaWindow::from_label(&self.window).or_else(|| {
+            self.window
+                .to_ascii_lowercase()
+                .contains("week")
+                .then_some(QuotaWindow::Weekly)
+        });
+        let id = self.id.trim().to_ascii_lowercase();
+        let from_id = if id.contains("weekly") {
+            Some(QuotaWindow::Weekly)
+        } else {
+            QuotaWindow::from_label(id.rsplit('-').next().unwrap_or(&id))
+        };
+        match (declared, from_id) {
+            (Some(a), Some(b)) if a != b => None,
+            _ => declared.or(from_id),
+        }
+    }
+
+    pub fn is_weekly(&self) -> bool {
+        self.period() == Some(QuotaWindow::Weekly)
+    }
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QuotaGroup {
     pub name: String,
     pub buckets: Vec<QuotaBucket>,
+}
+
+impl QuotaGroup {
+    pub(crate) fn weekly_buckets(&self) -> impl Iterator<Item = &QuotaBucket> {
+        self.buckets.iter().filter(|b| b.is_weekly() && !b.disabled)
+    }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -155,6 +214,8 @@ pub struct ProbeResult {
 #[serde(default)]
 pub struct AccountCheck {
     pub checked_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_at_ms: Option<i64>,
     pub tier: Option<String>,
     pub project_id: Option<String>,
     pub models: Vec<ModelQuota>,
@@ -199,6 +260,53 @@ impl AccountCheck {
                 .unwrap_or("未检测")
         )
     }
+    pub(crate) fn weekly_buckets(&self) -> impl Iterator<Item = (&QuotaGroup, &QuotaBucket)> {
+        self.groups
+            .iter()
+            .flat_map(|group| group.weekly_buckets().map(move |bucket| (group, bucket)))
+    }
+
+    pub fn weekly_detail(&self) -> String {
+        let mut lines = Vec::new();
+        for (group, b) in self.weekly_buckets() {
+            lines.push(format!(
+                "{} [{}]  剩余 {}  重置 {}",
+                display_text(&group.name, 160),
+                display_text(&b.id, 128),
+                percentage(b.remaining_fraction),
+                reset_time(b.reset_time.as_deref())
+            ));
+            match &b.weekly_estimate {
+                Some(e) => {
+                    lines.push(format!(
+                        "  整周约 {} Token，剩余约 {} Token",
+                        token_amount(e.total_tokens),
+                        token_amount(e.remaining_tokens)
+                    ));
+                    lines.push(match (e.total_usd, e.remaining_usd) {
+                        (Some(total), Some(left)) => {
+                            format!("  参考金额约 {total:.2} 美元，剩余约 {left:.2} 美元")
+                        }
+                        _ => "  参考金额未知（样本缺少模型费率）".into(),
+                    });
+                    lines.push(format!(
+                        "  样本 {} 次请求，额度净降 {:.2} 个百分点",
+                        e.observed_requests,
+                        e.observed_fraction * 100.0
+                    ));
+                }
+                None => lines.push(format!(
+                    "  Token 和参考金额待估算。{}",
+                    b.weekly_pending
+                        .map_or("请按 u 或运行 check 刷新采样。", |s| s.label())
+                )),
+            }
+        }
+        if lines.is_empty() {
+            lines.push("尚无可用的周额度桶，可刷新额度后再查看。".into());
+        }
+        lines.join("\n")
+    }
     pub fn detail(&self) -> String {
         let mut lines = vec![
             format!("查询时间：{}", checked_time(self.checked_at)),
@@ -233,6 +341,7 @@ impl AccountCheck {
                 display_text(&item.detail, 240)
             ));
         }
+        lines.extend(["".into(), "周额度估算".into(), self.weekly_detail()]);
         lines.extend(["".into(), "模型原始额度（目录存在不代表能够推理）：".into()]);
         if self.models.is_empty() {
             lines.push("  未取得模型额度，状态未知。".into());
@@ -312,7 +421,14 @@ fn checked_time(value: i64) -> String {
         .map(|date| date.format("%Y-%m-%d %H:%M:%S UTC").to_string())
         .unwrap_or_else(|| "未知".into())
 }
-fn reset_time(value: Option<&str>) -> String {
+fn token_amount(tokens: u64) -> String {
+    match tokens {
+        0..10_000 => tokens.to_string(),
+        10_000..100_000_000 => format!("{:.2} 万", tokens as f64 / 10_000.0),
+        _ => format!("{:.2} 亿", tokens as f64 / 100_000_000.0),
+    }
+}
+pub(crate) fn reset_time(value: Option<&str>) -> String {
     value
         .filter(|text| !text.trim().is_empty())
         .map(|text| {
@@ -326,11 +442,13 @@ fn reset_time(value: Option<&str>) -> String {
         })
         .unwrap_or_else(|| "未知".into())
 }
-fn percentage(value: Option<f64>) -> String {
-    value
-        .filter(|v| valid_fraction(*v))
-        .map(|v| format!("{:.1}%", v * 100.0))
-        .unwrap_or_else(|| "未知".into())
+pub(crate) fn percentage(value: Option<f64>) -> String {
+    match value.filter(|v| valid_fraction(*v)) {
+        None => "未知".into(),
+        Some(0.0) => "0.0%".into(),
+        Some(value) if value < 0.001 => "<0.1%".into(),
+        Some(value) => format!("{:.1}%", value * 100.0),
+    }
 }
 
 fn hide_token_patterns(text: &str) -> String {
@@ -633,7 +751,13 @@ fn optional_text<'a>(map: &'a Map<String, Value>, field: &str) -> ParseResult<Op
     }
 }
 fn fraction(map: &Map<String, Value>) -> ParseResult<Option<f64>> {
-    match map.get("remainingFraction") {
+    let tagged = map.get("remaining").filter(|remaining| {
+        remaining.get("case").and_then(Value::as_str) == Some("remainingFraction")
+    });
+    let value = tagged
+        .and_then(|remaining| remaining.get("value"))
+        .or_else(|| map.get("remainingFraction"));
+    match value {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value
             .as_f64()
@@ -748,6 +872,13 @@ fn parse_groups(value: &Value, credential: &Credential) -> ParseResult<Vec<Quota
         for bucket in buckets {
             let bucket = bucket.as_object().ok_or("额度桶结构无效。")?;
             parsed.push(QuotaBucket {
+                disabled: match bucket.get("disabled") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(value)) => *value,
+                    _ => return Err("额度桶禁用标记格式无效。"),
+                },
+                weekly_estimate: None,
+                weekly_pending: None,
                 id: optional_text(bucket, "bucketId")?
                     .map(|id| safe_remote(id, credential, 128))
                     .unwrap_or_default(),
@@ -905,7 +1036,13 @@ pub(crate) fn query_with_proxy(credential: &Credential, proxy: &RequestProxy) ->
         );
     }
     match HttpTransport::new(proxy) {
-        Ok(transport) => query_with(credential, now, &transport),
+        Ok(transport) => {
+            let mut reading = query_with(credential, now, &transport);
+            let received = Utc::now();
+            reading.checked_at = received.timestamp();
+            reading.checked_at_ms = Some(received.timestamp_millis());
+            reading
+        }
         Err(_) => failure_snapshot(
             now,
             CheckStatus::NetworkError,
@@ -1191,6 +1328,24 @@ mod tests {
         assert_eq!(check.groups[0].buckets[1].remaining_fraction, Some(0.0));
         assert!(check.detail().contains("未知"));
         assert!(check.tier.is_none());
+    }
+
+    #[test]
+    fn weekly_readings_accept_tagged_fractions_and_ignore_other_oneof_cases() {
+        let groups = parse_groups(
+            &json!({"groups":[{"buckets":[
+                {"bucketId":"gemini-weekly","remaining":{"case":"remainingFraction","value":0.91}},
+                {"window":"WEEKLY","remaining":{"case":"remainingAmount","value":10}},
+                {"window":"5h","disabled":true,"remainingFraction":1}
+            ]}]}),
+            &credential(),
+        )
+        .unwrap();
+        let b = &groups[0].buckets;
+        assert!(b[0].is_weekly() && b[1].is_weekly());
+        assert_eq!(b[0].remaining_fraction, Some(0.91));
+        assert_eq!(b[1].remaining_fraction, None);
+        assert!(b[2].disabled && !b[2].is_weekly());
     }
 
     #[test]

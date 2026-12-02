@@ -16,7 +16,7 @@ use crate::{
     oauth, platform,
     quota::{self, AccountCheck, CheckStatus, EndpointResult, ProbeResult},
     store::{self, Store},
-    switcher,
+    switcher, weekly,
 };
 
 #[derive(Clone)]
@@ -99,9 +99,16 @@ impl Service {
             bail!("账号 {name} 已存在；覆盖时请明确使用 --replace。");
         }
         let credential = platform::capture(&self.config, target)?;
+        let history = state
+            .accounts
+            .get_mut(name)
+            .filter(|old| old.credential.same_account(&credential))
+            .map(|old| std::mem::take(&mut old.weekly_history))
+            .unwrap_or_default();
         state.accounts.insert(
             name.into(),
             Account {
+                weekly_history: history,
                 check: None,
                 name: name.into(),
                 credential,
@@ -180,7 +187,22 @@ impl Service {
                 }
                 // A metadata failure is a saved observation, not a failed RT import.
                 // This path never invokes a generation endpoint.
-                let check = query(&credential);
+                let mut check = query(&credential);
+                let mut history = before
+                    .accounts
+                    .values()
+                    .filter(|entry| {
+                        entry
+                            .credential
+                            .email
+                            .eq_ignore_ascii_case(&credential.email)
+                            || (entry.credential.email.is_empty()
+                                && entry.credential.refresh_token == *token)
+                    })
+                    .max_by_key(|entry| entry.check.as_ref().map(|reading| reading.checked_at))
+                    .map(|entry| entry.weekly_history.clone())
+                    .unwrap_or_default();
+                weekly::observe(&self.config, &credential, &mut check, &mut history);
                 if let Some(project) = &check.project_id {
                     credential.project_id = Some(project.clone());
                 }
@@ -233,6 +255,7 @@ impl Service {
                             updated.project_id = entry.credential.project_id.clone();
                         }
                         entry.credential = updated;
+                        entry.weekly_history = history.clone();
                         entry.check = Some(check.clone());
                         entry.saved_at = chrono::Utc::now().timestamp();
                     }
@@ -251,6 +274,7 @@ impl Service {
                 state.accounts.insert(
                     alias.clone(),
                     Account {
+                        weekly_history: history,
                         check: Some(check.clone()),
                         name: alias.clone(),
                         credential,
@@ -369,6 +393,8 @@ impl Service {
         } else if let Some(previous) = &original.check {
             check.probe = previous.probe.clone();
         }
+        let mut history = original.weekly_history.clone();
+        weekly::observe(&self.config, &credential, &mut check, &mut history);
         let _lock = store.lock()?;
         let mut state = store.load()?;
         let current = state
@@ -394,6 +420,7 @@ impl Service {
             bail!("检测期间已有其他操作更新结果；未覆盖，请查看最新账号详情。");
         }
         current.credential = credential;
+        current.weekly_history = history;
         current.check = Some(check.clone());
         store.write(&state)?;
         Ok(check)
@@ -535,7 +562,9 @@ fn ensure_import_unchanged(
     for name in names {
         match (before.accounts.get(name), current.accounts.get(name)) {
             (Some(old), Some(new))
-                if old.credential == new.credential && old.saved_at == new.saved_at => {}
+                if old.credential == new.credential
+                    && old.saved_at == new.saved_at
+                    && serde_json::to_value(&old.check)? == serde_json::to_value(&new.check)? => {}
             _ => bail!(
                 "导入验证期间相关账号已被其他操作新增、删除或更新；未覆盖新数据，请重新导入。"
             ),
@@ -576,6 +605,7 @@ fn redact_error(error: &anyhow::Error, credential: &Credential) -> String {
 fn check_failure(message: String) -> AccountCheck {
     AccountCheck {
         checked_at: chrono::Utc::now().timestamp(),
+        checked_at_ms: None,
         tier: None,
         project_id: None,
         models: vec![],
@@ -650,6 +680,7 @@ mod rt_import_tests {
         state.accounts.insert(
             alias.into(),
             Account {
+                weekly_history: vec![],
                 check: None,
                 name: alias.into(),
                 credential,
@@ -908,6 +939,7 @@ mod rt_import_tests {
     fn observed(status: CheckStatus) -> AccountCheck {
         AccountCheck {
             checked_at: chrono::Utc::now().timestamp(),
+            checked_at_ms: None,
             tier: Some("test-tier".into()),
             project_id: Some("test-project".into()),
             models: vec![quota::ModelQuota {
@@ -1017,6 +1049,64 @@ mod rt_import_tests {
         assert!(check.has_failures());
         assert!(check.probe.is_none());
         assert!(!service.config.gemini_dir.exists());
+    }
+
+    #[test]
+    fn weekly_usage_survives_import_checks_failures_and_rename() {
+        use crate::weekly::tests::{conversations, reading, BASE};
+        let dir = crate::test_support::temp_dir();
+        let service = service(dir.path());
+        let user = verified("1//quota-fixture", "quota@example.test");
+        conversations(service.config(), &user);
+        let reset = BASE + 6 * 86400;
+        let import = service
+            .import_rt_with_checks(
+                "1//quota-fixture",
+                Some("初始"),
+                false,
+                false,
+                |_| Ok(user.clone()),
+                |_| reading(BASE, 0.97, reset),
+            )
+            .unwrap();
+        assert_eq!(import.added, ["初始"]);
+        service.rename("初始", "工作").unwrap();
+        let mut failed = observed(CheckStatus::NetworkError);
+        failed.checked_at = BASE + 10;
+        let backend = MockChecks::new(vec![failed, reading(BASE + 61, 0.91, reset)]);
+        service
+            .check_account_using("工作", None, false, &backend)
+            .unwrap();
+        let result = service
+            .check_account_using("工作", None, false, &backend)
+            .unwrap();
+        assert_eq!(backend.probe_calls.get(), 0);
+        assert_eq!(
+            result.groups[0].buckets[0]
+                .weekly_estimate
+                .as_ref()
+                .unwrap()
+                .total_tokens,
+            52_500_000
+        );
+        assert!(result.detail().contains("130.00 美元"));
+        let reimport = service
+            .import_rt_with_checks(
+                "1//quota-fixture",
+                None,
+                false,
+                false,
+                |_| Ok(user.clone()),
+                |_| reading(BASE + 65, 0.91, reset),
+            )
+            .unwrap();
+        assert_eq!(reimport.updated, ["工作"]);
+        let snapshot = service.list().unwrap().remove(0).check.unwrap();
+        assert_eq!(
+            serde_json::to_value(snapshot).unwrap()["groups"][0]["buckets"][0]["weekly_estimate"]
+                ["remaining_tokens"],
+            47_775_000
+        );
     }
 
     #[test]

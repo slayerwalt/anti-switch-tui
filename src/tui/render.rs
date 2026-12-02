@@ -22,6 +22,7 @@ struct Palette {
     background: Color,
     foreground: Color,
     accent: Color,
+    desktop_badge: Color,
     dim: Color,
     error: Color,
     success: Color,
@@ -34,6 +35,7 @@ impl Palette {
                 background: Color::Reset,
                 foreground: Color::Reset,
                 accent: Color::Reset,
+                desktop_badge: Color::Reset,
                 dim: Color::Reset,
                 error: Color::Reset,
                 success: Color::Reset,
@@ -43,6 +45,7 @@ impl Palette {
             background: Color::Rgb(40, 42, 54),
             foreground: Color::Rgb(248, 248, 242),
             accent: Color::Rgb(139, 233, 253),
+            desktop_badge: Color::Rgb(189, 147, 249),
             dim: Color::Rgb(98, 114, 164),
             error: Color::Rgb(255, 85, 85),
             success: Color::Rgb(80, 250, 123),
@@ -175,6 +178,9 @@ fn nav(frame: &mut Frame<'_>, app: &App, area: Rect, palette: &Palette) {
 
 fn content(frame: &mut Frame<'_>, app: &App, area: Rect, palette: &Palette) {
     let title = match app.page {
+        Page::Accounts if app.current_error.is_some() => {
+            format!(" 账号 · {} · 登录状态未知 ", app.accounts.len())
+        }
         Page::Accounts => format!(" 账号 · {} ", app.accounts.len()),
         Page::Backups => " 切换备份 ".into(),
         Page::Settings => " 设置 ".into(),
@@ -267,7 +273,7 @@ fn accounts(frame: &mut Frame<'_>, app: &App, area: Rect, palette: &Palette) {
     let visible = app.visible_accounts();
     if visible.is_empty() {
         let empty = if app.accounts.is_empty() {
-            "\n 还没有保存的账号\n\n 按 i 粘贴 RT 导入，或在官方客户端登录后按 a 保存。\n 导入后可查看 Gemini 4 额度，按 Enter 查看可用模型。"
+            "\n 还没有保存的账号\n\n 按 i 粘贴 RT 导入，或在官方客户端登录后按 a 保存。\n 导入后可查看 5 小时和周额度，按 Enter 查看可用模型。"
         } else {
             "\n 没有匹配的账号\n\n 按 / 修改过滤条件，或按 Esc 清除。"
         };
@@ -282,12 +288,46 @@ fn accounts(frame: &mut Frame<'_>, app: &App, area: Rect, palette: &Palette) {
     account_list(frame, app, &visible, body, palette);
 }
 
-fn account_email(account: &AccountSummary) -> String {
-    if account.email.is_empty() {
+fn account_identity(
+    app: &App,
+    account: &AccountSummary,
+    width: usize,
+    can_wrap: bool,
+    palette: &Palette,
+) -> Vec<Line<'static>> {
+    let email = if account.email.is_empty() {
         "未记录邮箱".into()
     } else {
         safe(&account.email)
+    };
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let email_style = bold.fg(palette.accent);
+    let mut tags = Line::default();
+    for (target, label, color) in [
+        (Target::Cli, "CLI", palette.accent),
+        (Target::Desktop, "客户端", palette.desktop_badge),
+    ] {
+        let tag = match app.marker(&account.name, target) {
+            "当前" => Span::styled(format!("[{label}]"), bold.fg(palette.background).bg(color)),
+            "冲突" => Span::styled(format!("{label} 冲突"), bold.fg(palette.error)),
+            _ => continue,
+        };
+        if !tags.spans.is_empty() {
+            tags.push_span(" ");
+        }
+        tags.push_span(tag);
     }
+    if tags.spans.is_empty() {
+        return vec![Line::styled(fit(&email, width), email_style)];
+    }
+    let tag_space = 1 + tags.width();
+    if can_wrap && email.width() + tag_space > width {
+        return vec![Line::styled(fit(&email, width), email_style), tags];
+    }
+    let mut line = Line::styled(fit(&email, width.saturating_sub(tag_space)), email_style);
+    line.push_span(" ");
+    line.spans.extend(tags.spans);
+    vec![line]
 }
 
 fn account_list(
@@ -297,62 +337,91 @@ fn account_list(
     area: Rect,
     palette: &Palette,
 ) {
+    if area.is_empty() {
+        return;
+    }
     let heading = Style::default()
         .fg(palette.dim)
         .add_modifier(Modifier::BOLD);
     let mut state = TableState::default();
-    if area.width < 52 || area.height < 3 {
-        let rows = accounts
-            .iter()
-            .map(|account| Row::new([account_email(account), current_flags(app, &account.name)]));
-        let mut table = Table::new(rows, [Constraint::Min(10), Constraint::Length(4)])
-            .highlight_symbol("› ")
-            .row_highlight_style(palette.selected());
-        if area.height > 1 {
-            table = table.header(Row::new(["邮箱", "C/D"]).style(heading));
-        }
-        state.select(Some(app.selected));
-        frame.render_stateful_widget(table, area, &mut state);
-        return;
-    }
-
-    // Reserve two cells each for the selection marker and the gap between columns.
-    let available = area.width - 4;
-    let info_width = (available / 3).clamp(24, 44);
+    // Leave at least 28 cells for the quota labels, tracks and percentages beside the email.
+    let stacked = area.width < 56;
+    let card_height = if stacked { 5 } else { 4 };
+    let compact = area.height < card_height;
+    let card_height = if compact { 1 } else { card_height };
+    let single_column = stacked || compact;
+    let available = area.width.saturating_sub(if single_column { 2 } else { 4 });
+    let info_width = if single_column {
+        0
+    } else {
+        (available / 3).clamp(24, 44)
+    };
     let quota_width = available - info_width;
-    let height = usize::from(area.height - 1);
-    // Each card has at least four identity/status lines unless the viewport is shorter.
-    // Only build quota graphics for accounts near the selection that could fit on screen.
-    let window = height.div_ceil(height.min(4));
+    let show_heading = area.height > card_height;
+    let height = usize::from(area.height - u16::from(show_heading));
+    let window = height.div_ceil(usize::from(card_height));
     let first = app.selected.saturating_sub(window - 1);
-    let rows = accounts
-        .iter()
-        .skip(first)
-        .take(2 * window - 1)
-        .map(|account| {
-            let info = account_info(app, account, usize::from(info_width), height, palette);
-            let quotas = quota_lines(account, usize::from(quota_width), height, palette);
-            let row_height = info.len().max(quotas.len()).min(height);
-            Row::new([Cell::from(info), Cell::from(quotas)])
-                .height(row_height as u16)
-                .bottom_margin(u16::from(row_height < height))
-        });
+    // Table applies row_highlight_style after the spans. Set the selected row's
+    // background first so the filled login tags retain their own colors.
     let selected = if palette.background == Color::Reset {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
         Style::default().bg(Color::Rgb(52, 55, 70))
     };
-    let table = Table::new(
-        rows,
-        [
+    let rows = accounts
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(2 * window - 1)
+        .map(|(index, account)| {
+            let (row, row_height) = if single_column {
+                let mut lines = account_identity(
+                    app,
+                    account,
+                    usize::from(available),
+                    !compact && height > 5,
+                    palette,
+                );
+                if !compact {
+                    lines.extend(quota_lines(account, usize::from(quota_width), palette));
+                }
+                let n = lines.len();
+                (Row::new([Cell::from(lines)]), n)
+            } else {
+                let info = account_info(app, account, usize::from(info_width), height, palette);
+                let quotas = quota_lines(account, usize::from(quota_width), palette);
+                let n = info.len().max(quotas.len()).min(height);
+                (Row::new([Cell::from(info), Cell::from(quotas)]), n)
+            };
+            row.height(row_height as u16)
+                .bottom_margin(u16::from(!compact && row_height < height))
+                .style(if index == app.selected {
+                    selected
+                } else {
+                    Style::default()
+                })
+        });
+    let widths = if single_column {
+        vec![Constraint::Length(quota_width)]
+    } else {
+        vec![
             Constraint::Length(info_width),
             Constraint::Length(quota_width),
-        ],
-    )
-    .header(Row::new(["邮箱", "Gemini 4 剩余额度"]).style(heading))
-    .highlight_symbol("› ")
-    .row_highlight_style(selected)
-    .column_spacing(2);
+        ]
+    };
+    let mut table = Table::new(rows, widths)
+        .highlight_symbol("› ")
+        .column_spacing(2);
+    if show_heading {
+        let header = if compact {
+            Row::new(["邮箱"])
+        } else if stacked {
+            Row::new(["邮箱 / 分组剩余额度"])
+        } else {
+            Row::new(["邮箱", "分组剩余额度"])
+        };
+        table = table.header(header.style(heading));
+    }
     state.select(Some(app.selected - first));
     frame.render_stateful_widget(table, area, &mut state);
 }
@@ -364,21 +433,7 @@ fn account_info(
     height: usize,
     palette: &Palette,
 ) -> Vec<Line<'static>> {
-    let marker = |target| match app.marker(&account.name, target) {
-        "" => "—",
-        value => value,
-    };
-    let email_style = Style::default()
-        .fg(palette.accent)
-        .add_modifier(Modifier::BOLD);
-    let mut lines = vec![
-        Line::styled(fit(&account_email(account), width), email_style),
-        Line::raw(format!(
-            "CLI {}  客户端 {}",
-            marker(Target::Cli),
-            marker(Target::Desktop)
-        )),
-    ];
+    let mut lines = account_identity(app, account, width, true, palette);
     let query = format!("上次查询 {}", quota_label(account));
     let checked = account
         .check
@@ -402,84 +457,90 @@ fn account_info(
     lines
 }
 
-fn current_flags(app: &App, name: &str) -> String {
-    let flag = |target, letter| match app.marker(name, target) {
-        "当前" => format!("{letter}"),
-        "冲突" => format!("{letter}!"),
-        "未知" => format!("{letter}?"),
-        _ => String::new(),
-    };
-    format!("{}{}", flag(Target::Cli, 'C'), flag(Target::Desktop, 'D'))
-}
-
-fn quota_lines(
-    account: &AccountSummary,
-    width: usize,
-    height: usize,
-    palette: &Palette,
-) -> Vec<Line<'static>> {
-    let muted = Style::default().fg(palette.dim);
-    let Some(check) = &account.check else {
-        return vec![Line::styled("尚未查询 · 按 u 刷新", muted)];
-    };
-    let models = quota_view::models(check);
-    let total = models.len();
-    if total == 0 {
-        let message = if check.quota_label() == "查询失败" {
-            "上次查询失败"
-        } else if check.models.is_empty() {
-            "上游未返回模型额度"
-        } else {
-            "未发现 Gemini 4 模型"
-        };
-        return vec![Line::styled(message, muted)];
+fn quota_lines(account: &AccountSummary, width: usize, palette: &Palette) -> Vec<Line<'static>> {
+    let bars = quota_view::shared_bars(account.check.as_ref());
+    if width < 70 {
+        return compact_quota_lines(&bars, width, palette);
     }
-
-    let columns = if width >= 70 { 2 } else { 1 };
-    let capacity = columns * (height / 2).min(3);
-    let shown = models.take(capacity).collect::<Vec<_>>();
-    let mut lines = Vec::new();
-    for pair in shown.chunks(columns) {
-        let tile = if let [left, right] = pair {
-            let left_width = (width - 2) / 2;
-            let [mut title, mut track] = quota_tile(left, left_width, palette);
-            let [right_title, right_track] = quota_tile(right, width - 2 - left_width, palette);
-            title.push_span("  ");
-            title.spans.extend(right_title.spans);
-            track.push_span("  ");
-            track.spans.extend(right_track.spans);
-            [title, track]
-        } else {
-            quota_tile(&pair[0], width, palette)
-        };
-        lines.extend(tile);
-    }
-    if lines.len() < height {
-        if total > shown.len() {
-            lines.push(Line::styled(
-                format!("另有 {} 款", total - shown.len()),
-                muted,
-            ));
-        } else if shown.iter().any(quota_view::DisplayGroup::has_differences) {
-            lines.push(Line::styled("条取最低 · ? 部分未知", muted));
-        }
+    let left_width = (width - 2) / 2;
+    let mut lines = Vec::with_capacity(4);
+    for pair in bars.chunks_exact(2) {
+        let [mut title, mut track] = quota_tile(&pair[0], left_width, palette);
+        let [right_title, right_track] = quota_tile(&pair[1], width - 2 - left_width, palette);
+        title.push_span("  ");
+        title.spans.extend(right_title.spans);
+        track.push_span("  ");
+        track.spans.extend(right_track.spans);
+        lines.extend([title, track]);
     }
     lines
 }
 
-fn quota_tile(
-    model: &quota_view::DisplayGroup,
+fn compact_quota_lines(
+    bars: &[quota_view::QuotaBar; 4],
     width: usize,
     palette: &Palette,
-) -> [Line<'static>; 2] {
-    let value = model.preview_value();
-    let available = width.saturating_sub(value.width());
-    let reset = [model.reset(false), model.reset(true)]
-        .into_iter()
-        .map(|time| format!("重置 {time}  "))
-        .find(|time| time.width() + model.short.width() < available)
+) -> Vec<Line<'static>> {
+    let labels = bars.each_ref().map(|bar| {
+        if width < 32 {
+            bar.label.strip_suffix("额度").unwrap_or(bar.label)
+        } else {
+            bar.label
+        }
+    });
+    let label_width = labels.iter().map(|label| label.width()).max().unwrap_or(0);
+    let value_width = 6; // "100.0%"
+    let available = width.saturating_sub(label_width + value_width + 2);
+    // Reserve the same reset column for all four readings so that the tracks align.
+    let reset_column = [0, 1].into_iter().find_map(|i| {
+        let column = "  重置 ".width()
+            + bars
+                .iter()
+                .filter_map(|bar| bar.resets.as_ref().map(|resets| resets[i].width()))
+                .max()?;
+        (column + 8 <= available).then_some((i, column))
+    });
+    let track_width = available - reset_column.map_or(0, |(_, column)| column);
+    bars.iter()
+        .zip(labels)
+        .map(|(bar, label)| {
+            let mut line = Line::from(Span::styled(
+                label,
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
+            line.push_span(" ".repeat(label_width - label.width() + 1));
+            line.spans
+                .extend(quota_track(bar.fraction, track_width, palette).spans);
+            line.push_span(" ".repeat(value_width - bar.value.width() + 1));
+            line.push_span(Span::styled(
+                bar.value.clone(),
+                Style::default().fg(if bar.fraction.is_some() {
+                    palette.success
+                } else {
+                    palette.dim
+                }),
+            ));
+            if let (Some((i, _)), Some(resets)) = (reset_column, &bar.resets) {
+                line.push_span(Span::styled(
+                    format!("  重置 {}", resets[i]),
+                    Style::default().fg(palette.dim),
+                ));
+            }
+            line
+        })
+        .collect()
+}
+
+fn quota_tile(bar: &quota_view::QuotaBar, width: usize, palette: &Palette) -> [Line<'static>; 2] {
+    let available = width.saturating_sub(bar.value.width());
+    let reset = bar
+        .resets
+        .iter()
+        .flatten()
+        .map(|time| format!("重置 {time} "))
+        .find(|time| time.width() + bar.label.width() < available)
         .unwrap_or_default();
-    let name = fit(&model.short, available.saturating_sub(reset.width() + 1));
+    let name = fit(bar.label, available.saturating_sub(reset.width() + 1));
     let gap = available.saturating_sub(name.width() + reset.width());
     let muted = Style::default().fg(palette.dim);
     let known = Style::default().fg(palette.success);
@@ -488,31 +549,32 @@ fn quota_tile(
         Span::raw(" ".repeat(gap)),
         Span::styled(reset, muted),
         Span::styled(
-            value,
-            if model.minimum.is_some() {
-                known
-            } else {
-                muted
-            },
+            bar.value.clone(),
+            if bar.fraction.is_some() { known } else { muted },
         ),
     ]);
-    let track = match model.minimum {
+    [title, quota_track(bar.fraction, width, palette)]
+}
+
+fn quota_track(fraction: Option<f64>, width: usize, palette: &Palette) -> Line<'static> {
+    let muted = Style::default().fg(palette.dim);
+    match fraction {
         Some(fraction) => {
             let filled = (fraction * width as f64).floor() as usize;
             Line::from(vec![
-                Span::styled("━".repeat(filled), known),
+                Span::styled("━".repeat(filled), Style::default().fg(palette.success)),
                 Span::styled("┄".repeat(width - filled), muted),
             ])
         }
-        None => {
+        None if width > 0 => {
             let left = (width - 1) / 2;
             Line::styled(
                 format!("{}?{}", "┄".repeat(left), "┄".repeat(width - left - 1)),
                 muted,
             )
         }
-    };
-    [title, track]
+        None => Line::default(),
+    }
 }
 
 fn quota_label(account: &AccountSummary) -> &str {
@@ -1004,57 +1066,55 @@ mod tests {
     }
 
     #[test]
-    fn quota_preview_counts_depth_groups_and_keeps_other_models_hidden() {
-        use crate::quota::{AccountCheck, ModelQuota};
-        let models = [
-            ("gemini-4-carbon-high", "Gemini 4 Carbon (High)", 0.42),
-            ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)", 0.42),
-            ("gemini-4-carbon", "Gemini 4 Carbon", 0.42),
-            ("gemini-4-argon", "Gemini 4 Argon", 0.57),
-            ("gemini-4-hydrogen", "Gemini 4 氢模型", 0.68),
-            ("gemini-4-helium", "Gemini 4 氦模型", 0.79),
-            ("claude-fixture", "Claude fixture", 0.73),
-        ]
-        .into_iter()
-        .map(|(id, display_name, value)| ModelQuota {
-            id: id.into(),
-            display_name: display_name.into(),
-            remaining_fraction: Some(value),
-            ..Default::default()
-        })
-        .collect();
+    fn four_shared_tracks_fit_both_wide_tiles_and_compact_rows() {
         let account = AccountSummary {
             name: "合成账号".into(),
             email: "fixture@example.test".into(),
             saved_at: 0,
             expires_at: 0,
-            check: Some(AccountCheck {
-                models,
-                ..Default::default()
-            }),
+            check: Some(
+                serde_json::from_value(serde_json::json!({"groups":[{"buckets":[
+                    {"id":"gemini-weekly", "remaining_fraction":0.943},
+                    {"id":"3p-5h", "remaining_fraction":0},
+                    {"id":"gemini-5h", "remaining_fraction":1, "reset_time":"2026-12-02T09:56:00Z"},
+                    {"id":"3p-weekly", "remaining_fraction":null}
+                ]}]}))
+                .unwrap(),
+            ),
         };
-        for width in [24, 56, 70, 100] {
-            let lines = quota_lines(&account, width, 8, &Palette::new());
+        for width in [24, 32, 56, 69, 70, 100, 150] {
+            let lines = quota_lines(&account, width, &Palette::new());
+            assert_eq!(lines.len(), 4);
+            assert!(lines.iter().all(|line| line.width() <= width));
             let screen = lines
                 .iter()
                 .map(Line::to_string)
                 .collect::<Vec<_>>()
                 .join("\n");
-            assert_eq!(screen.matches("Carbon").count(), 1, "{screen}");
-            assert_eq!(screen.matches("42.0%").count(), 1, "{screen}");
-            assert!(screen.contains("Argon") && screen.contains("氢模型"));
-            assert!(!screen.contains("(High)") && !screen.contains("(Low)"));
-            assert!(!screen.contains("Claude") && !screen.contains("73.0%"));
-            assert!(lines.iter().all(|line| line.width() <= width), "{screen}");
-            let tile_width = if width >= 70 { (width - 2) / 2 } else { width };
-            let filled = tile_width * 42 / 100;
-            let track = format!("{}{}", "━".repeat(filled), "┄".repeat(tile_width - filled));
-            assert!(lines[1].to_string().starts_with(&track));
-            if width >= 70 {
-                assert!(lines[0].to_string().contains("Argon") && screen.contains("氦模型"));
-            } else {
-                assert!(screen.contains("另有 1 款"), "{screen}");
+            for label in [
+                "Gemini 5h",
+                "Gemini 周",
+                "Claude & GPT 5h",
+                "Claude & GPT 周",
+            ] {
+                assert_eq!(screen.matches(label).count(), 1, "{screen}");
             }
+            let tracks: Vec<_> = screen
+                .split(|c| !matches!(c, '━' | '┄' | '?'))
+                .filter(|s| !s.is_empty())
+                .collect();
+            assert_eq!(tracks.len(), 4, "{screen}");
+            assert!(tracks[0].chars().all(|c| c == '━'));
+            let cells = tracks[1].chars().count();
+            assert_eq!(
+                tracks[1].matches('━').count(),
+                (0.943 * cells as f64).floor() as usize
+            );
+            assert!(tracks[2].chars().all(|c| c == '┄'));
+            assert!(tracks[3].contains('?'));
+            assert!(tracks
+                .iter()
+                .all(|track| track.chars().count().abs_diff(cells) <= 1));
         }
     }
 }

@@ -28,8 +28,20 @@ fn consumer() -> String {
     "consumer".into()
 }
 
+impl Credential {
+    pub(crate) fn same_account(&self, other: &Self) -> bool {
+        if self.email.is_empty() || other.email.is_empty() {
+            self.refresh_token == other.refresh_token
+        } else {
+            self.email.eq_ignore_ascii_case(&other.email)
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Account {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weekly_history: Vec<crate::weekly::WeeklyTracker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<crate::quota::AccountCheck>,
     pub name: String,

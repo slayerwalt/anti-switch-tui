@@ -80,6 +80,7 @@ impl Fixture {
         state.accounts.insert(
             name.into(),
             Account {
+                weekly_history: vec![],
                 name: name.into(),
                 credential: anti_switch_cli::account::parse_credential(&native(name, expires))
                     .unwrap(),
@@ -393,6 +394,7 @@ fn dry_run_does_not_create_lock_backup_or_refresh_token() {
     state.accounts.insert(
         "expired".into(),
         Account {
+            weekly_history: vec![],
             check: None,
             name: "expired".into(),
             saved_at: 0,

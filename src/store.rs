@@ -248,6 +248,7 @@ mod tests {
         value.accounts.insert(
             "工作".into(),
             Account {
+                weekly_history: vec![],
                 check: None,
                 name: "工作".into(),
                 saved_at: 10,

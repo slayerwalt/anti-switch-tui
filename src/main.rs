@@ -94,7 +94,7 @@ enum Command {
         #[arg(long, help = "离线模式下拒绝 RT 在线导入，不发送验证请求")]
         offline: bool,
     },
-    #[command(about = "查询账号额度；显式 --probe 才发送一次模型请求")]
+    #[command(about = "查询账号额度并估算周总量，显式 --probe 才发送一次模型请求")]
     Check {
         #[arg(
             required_unless_present = "all",

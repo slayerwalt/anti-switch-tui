@@ -1,5 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::{backend::TestBackend, Terminal};
+use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
 use unicode_width::UnicodeWidthStr;
 
 use crate::model::{
@@ -56,15 +56,18 @@ fn app() -> App {
     app
 }
 
-fn text(app: &App, width: u16, height: u16) -> String {
+fn rendered(app: &App, width: u16, height: u16) -> Buffer {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|frame| render::draw(frame, app, 0)).unwrap();
-    let buffer = terminal.backend().buffer();
+    terminal.backend().buffer().clone()
+}
+
+fn buffer_text(buffer: &Buffer) -> String {
     let mut output = String::new();
-    for y in 0..height {
+    for y in 0..buffer.area.height {
         let mut x = 0;
-        while x < width {
+        while x < buffer.area.width {
             let symbol = buffer[(x, y)].symbol();
             output.push_str(symbol);
             // Wide glyphs occupy the following cells; those continuation
@@ -74,6 +77,10 @@ fn text(app: &App, width: u16, height: u16) -> String {
         output.push('\n');
     }
     output
+}
+
+fn text(app: &App, width: u16, height: u16) -> String {
+    buffer_text(&rendered(app, width, height))
 }
 
 #[test]
@@ -90,7 +97,7 @@ fn normal_screen_has_targets_navigation_accounts_and_context_keys() {
         "诊断",
         "邮箱",
         "personal@example.test",
-        "当前",
+        "[CLI] [客户端]",
         "Enter",
         "切换",
         "帮助",
@@ -101,10 +108,88 @@ fn normal_screen_has_targets_navigation_accounts_and_context_keys() {
 }
 
 #[test]
+fn login_badges_follow_each_target_and_keep_their_color_on_the_selected_row() {
+    let mut app = app();
+    app.current[0].target = Target::Cli;
+    app.current.push(CurrentAccount {
+        source: "模拟客户端".into(),
+        target: Target::Desktop,
+        name: Some("work".into()),
+        email: "work@example.test".into(),
+    });
+    for (width, height) in [(180, 28), (40, 28), (70, 13)] {
+        for selected in [0, 1] {
+            app.selected = selected;
+            app.target = if selected == 0 {
+                Target::Desktop
+            } else {
+                Target::Cli
+            };
+            let buffer = rendered(&app, width, height);
+            let screen = buffer_text(&buffer);
+            let badge_bg = |email: &str, tag: &str| {
+                let (y, row) = screen
+                    .lines()
+                    .enumerate()
+                    .find(|(_, row)| row.contains(email))
+                    .unwrap_or_else(|| panic!("未显示 {email}（{width}×{height}）\n{screen}"));
+                assert_eq!(screen.matches(tag).count(), 1, "{screen}");
+                let x = row[..row.find(tag).expect("标签应在对应邮箱旁")].width() as u16;
+                let cell = &buffer[(x, y as u16)];
+                if std::env::var_os("NO_COLOR").is_some() {
+                    assert_eq!(cell.bg, Color::Reset);
+                } else {
+                    let email_x = row[..row.find(email).unwrap()].width() as u16;
+                    assert_ne!(cell.bg, buffer[(email_x, y as u16)].bg);
+                    assert_ne!(cell.bg, cell.fg);
+                }
+                cell.bg
+            };
+            let cli = badge_bg("personal@example.test", "[CLI]");
+            let desktop = badge_bg("work@example.test", "[客户端]");
+            if std::env::var_os("NO_COLOR").is_none() {
+                assert_ne!(cli, desktop);
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_login_shows_both_badges_and_conflicts_or_read_errors_do_not_claim_ownership() {
+    let mut app = app();
+    let screen = text(&app, 180, 28);
+    assert!(screen.contains("personal@example.test [CLI] [客户端]"));
+    let inactive = screen
+        .lines()
+        .find(|line| line.contains("work@example.test"))
+        .unwrap();
+    assert!(!inactive.contains("CLI") && !inactive.contains("客户端"));
+    app.current.push(CurrentAccount {
+        source: "模拟 CLI".into(),
+        target: Target::Cli,
+        name: Some("work".into()),
+        email: "work@example.test".into(),
+    });
+    let conflict = text(&app, 180, 28);
+    assert!(!conflict.contains("[CLI]"));
+    assert_eq!(conflict.matches("CLI 冲突").count(), 2);
+    assert_eq!(conflict.matches("[客户端]").count(), 1);
+    app.current_error = Some("模拟读取失败".into());
+    let unknown = text(&app, 180, 28);
+    assert!(unknown.contains("登录状态未知"));
+    assert!(!unknown.contains("[CLI]") && !unknown.contains("[客户端]"));
+    app.current_error = None;
+    app.current.clear();
+    let no_login = text(&app, 180, 28);
+    assert!(!no_login.contains("[CLI]") && !no_login.contains("[客户端]"));
+    assert!(!no_login.contains("CLI —") && !no_login.contains("客户端 —"));
+}
+
+#[test]
 fn narrow_and_tiny_terminals_never_panic() {
     for (width, height) in [(70, 20), (40, 14), (30, 9), (12, 6), (1, 1)] {
         let mut app = app();
-        let mut check = gemini4_snapshot();
+        let mut check = account_quota_snapshot();
         for index in 0..12 {
             check.models.push(crate::quota::ModelQuota {
                 id: format!("gemini-4-extra-{index}"),
@@ -846,6 +931,7 @@ fn quota_snapshot() -> crate::quota::AccountCheck {
                 window: "weekly".into(),
                 remaining_fraction: Some(0.25),
                 reset_time: Some("2033-06-07T08:00:00Z".into()),
+                ..Default::default()
             }],
         }],
         endpoints: vec![EndpointResult {
@@ -873,6 +959,110 @@ fn quota_query_targets_the_selected_account_without_a_model_request() {
     assert!(probe_model.is_none());
     assert!(!offline);
     assert!(app.dialog.is_none());
+}
+
+#[test]
+fn weekly_dialog_reads_selected_cached_bucket_and_works_offline() {
+    let mut app = app();
+    app.offline = true;
+    let mut check = quota_snapshot();
+    check.groups[0].buckets[0].weekly_estimate = Some(crate::weekly::WeeklyEstimate {
+        total_tokens: 52_500_000,
+        remaining_tokens: 13_125_000,
+        total_usd: Some(130.0),
+        remaining_usd: Some(32.5),
+        observed_requests: 3,
+        observed_fraction: 0.06,
+    });
+    app.accounts[0].check = Some(check);
+    assert!(app.on_key(key(KeyCode::Char('w'))).is_none());
+    let Some(Dialog::Info { title, body, .. }) = &app.dialog else {
+        panic!("未打开周额度");
+    };
+    assert!(title.contains("周额度"));
+    for expected in [
+        "25.0%",
+        "5250.00 万 Token",
+        "130.00 美元",
+        "32.50 美元",
+        "3 次请求",
+    ] {
+        assert!(body.contains(expected));
+    }
+    assert!(!body.contains("目录快速模型"));
+}
+
+#[test]
+fn weekly_bars_match_the_dialog_when_model_catalog_reports_full_quota() {
+    let mut app = app();
+    app.accounts.truncate(1);
+    app.accounts[0].check = Some(serde_json::from_value(serde_json::json!({
+        "models": [
+            {"id":"gemini-4-neon", "display_name":"Gemini 4 Neon", "remaining_fraction":1.0, "reset_time":"2026-12-02T09:56:00Z"},
+            {"id":"gemini-4-carbon", "display_name":"Gemini 4 Carbon", "remaining_fraction":1.0, "reset_time":"2026-12-02T09:56:00Z"}
+        ],
+        "groups": [
+            {"name":"Gemini Models", "buckets":[
+                {"id":"gemini-5h", "window":"5h", "remaining_fraction":0.82},
+                {"id":"gemini-weekly", "remaining_fraction":0.943, "reset_time":"2026-12-08T06:41:57Z"}
+            ]},
+            {"name":"Claude and GPT models", "buckets":[{"id":"3p-weekly","remaining_fraction":1.0}]}
+        ]
+    })).unwrap());
+    let screen = text(&app, 210, 28);
+    let lines: Vec<_> = screen.lines().collect();
+    let top = lines
+        .iter()
+        .position(|line| line.contains("Gemini 5h"))
+        .unwrap();
+    let (five_hours, week) = lines[top].split_once("Gemini 周额度").unwrap();
+    assert!(five_hours.contains("82.0%"));
+    assert!(week.contains("94.3%") && week.contains("2026-12-08 06:41:57 UTC"));
+    let (five_hours, week) = lines[top + 2].split_once("Claude & GPT 周额度").unwrap();
+    assert!(five_hours.contains("Claude & GPT 5h") && five_hours.contains("未知"));
+    assert!(week.contains("100.0%"));
+    assert!(!screen.contains("Neon") && !screen.contains("Carbon"));
+    assert!(!screen.contains("2026-12-02 09:56:00 UTC"));
+
+    assert!(app.on_key(key(KeyCode::Char('w'))).is_none());
+    let Some(Dialog::Info { body, .. }) = &app.dialog else {
+        panic!("未打开周额度");
+    };
+    assert!(
+        body.contains("Gemini Models [gemini-weekly]  剩余 94.3%  重置 2026-12-08 06:41:57 UTC")
+    );
+    assert!(body.contains("Claude and GPT models [3p-weekly]  剩余 100.0%  重置 未知"));
+}
+
+#[test]
+fn compact_bars_work_without_models_or_estimates_and_keep_unknown_and_zero_distinct() {
+    let mut app = app();
+    app.accounts.truncate(1);
+    let check: crate::quota::AccountCheck = serde_json::from_value(serde_json::json!({
+        "groups":[{"name":"原始分组","buckets":[
+            {"id":"gemini-5h","remaining_fraction":null},
+            {"id":"gemini-weekly","remaining_fraction":0.0},
+            {"id":"3p-5h","remaining_fraction":0.000001},
+            {"id":"3p-weekly","remaining_fraction":0.35,"disabled":true},
+            {"id":"gemini-argon-wtu-weekly","remaining_fraction":0.32}
+        ]}]
+    }))
+    .unwrap();
+    let detail = check.weekly_detail();
+    app.accounts[0].check = Some(check);
+    let screen = text(&app, 110, 28);
+    for (label, value) in [
+        ("Gemini 5h", "未知"),
+        ("Gemini 周额度", "0.0%"),
+        ("Claude & GPT 5h", "<0.1%"),
+        ("Claude & GPT 周额度", "未知"),
+    ] {
+        let row = screen.lines().find(|l| l.contains(label)).unwrap();
+        assert!(row.contains(value), "{row}");
+    }
+    assert!(!screen.contains("32.0%") && !screen.contains("35.0%"));
+    assert!(detail.contains("[gemini-weekly]  剩余 0.0%"));
+    assert!(detail.contains("[gemini-argon-wtu-weekly]  剩余 32.0%"));
 }
 
 #[test]
@@ -1170,8 +1360,19 @@ fn invalid_model_identifiers_are_not_prefilled_or_submitted_as_commands() {
     assert!(!app.notice.text.contains("BAD_FLASH_SECRET_CANARY"));
 }
 
-fn gemini4_snapshot() -> crate::quota::AccountCheck {
+fn account_quota_snapshot() -> crate::quota::AccountCheck {
     let mut check = quota_snapshot();
+    check.groups = serde_json::from_value(serde_json::json!([
+        {"name":"Gemini Models","buckets":[
+            {"id":"gemini-5h","remaining_fraction":0.84,"reset_time":"2033-06-01T08:00:00Z"},
+            {"id":"gemini-weekly","remaining_fraction":0.25,"reset_time":"2033-06-07T08:00:00Z"}
+        ]},
+        {"name":"Claude and GPT models","buckets":[
+            {"id":"3p-5h","remaining_fraction":0.33},
+            {"id":"3p-weekly","remaining_fraction":0.66}
+        ]}
+    ]))
+    .unwrap();
     check.models = vec![
         crate::quota::ModelQuota {
             id: "opaque-carbon".into(),
@@ -1212,29 +1413,32 @@ fn gemini4_snapshot() -> crate::quota::AccountCheck {
 #[test]
 fn account_cards_show_quota_while_enter_lists_model_names_across_families() {
     let mut app = app();
-    app.accounts[0].check = Some(gemini4_snapshot());
+    app.accounts[0].check = Some(account_quota_snapshot());
     let screen = text(&app, 140, 30);
     for expected in [
-        "Gemini 4 剩余额度",
-        "Carbon",
-        "Argon",
-        "42.0%",
-        "57.0%",
-        "06-01 08:00",
-        "06-02 08:00",
+        "分组剩余额度",
+        "Gemini 5h",
+        "Gemini 周额度",
+        "Claude & GPT 5h",
+        "Claude & GPT 周额度",
+        "84.0%",
+        "25.0%",
+        "33.0%",
+        "66.0%",
         "可用模型",
     ] {
         assert!(screen.contains(expected), "默认额度页缺少 {expected}");
     }
-    assert_eq!(screen.matches("42.0%").count(), 1);
     for hidden in [
+        "Carbon",
+        "Argon",
         "Claude fixture",
         "Gemini 3 fixture",
         "Gemini 40 fixture",
+        "42.0%",
+        "57.0%",
         "73.0%",
         "89.0%",
-        "每周分组",
-        "49.5%",
     ] {
         assert!(!screen.contains(hidden), "默认页不应展示 {hidden}");
     }
@@ -1257,95 +1461,107 @@ fn account_cards_show_quota_while_enter_lists_model_names_across_families() {
 }
 
 #[test]
-fn gemini4_preview_preserves_unknown_zero_disabled_and_missing_family_states() {
+fn missing_snapshot_failed_summary_and_model_only_cache_keep_four_unknown_bars() {
+    use crate::quota::CheckStatus;
     let mut app = app();
-    assert!(text(&app, 120, 28).contains("尚未查询"));
-    let mut preview = |check: &crate::quota::AccountCheck| {
-        app.accounts[0].check = Some(check.clone());
-        text(&app, 120, 28)
-    };
-    let mut check = gemini4_snapshot();
-    check.models.truncate(1);
-    check.models[0].remaining_fraction = None;
-    let unknown = preview(&check);
-    assert!(unknown.contains("┄?┄"));
-    assert!(unknown
-        .lines()
-        .any(|line| line.contains("Carbon") && line.contains("未知")));
-    check.models[0].remaining_fraction = Some(0.0);
-    let empty = preview(&check);
-    assert!(empty.contains("0.0%") && empty.contains("┄┄┄") && !empty.contains('━'));
-    check.models[0].remaining_fraction = Some(1.0);
-    let full = preview(&check);
-    assert!(full.contains("100.0%") && full.contains("━━━") && !full.contains('┄'));
-    check.models[0].remaining_fraction = Some(0.000_001);
-    let tiny = preview(&check);
-    assert!(tiny.contains("<0.1%"));
-    assert!(!tiny.contains("耗尽"));
-    check.models[0].disabled = true;
-    assert!(preview(&check).contains("禁用"));
-    check.models[0].id = "gemini-3-fixture".into();
-    check.models[0].display_name = "Gemini 3 fixture".into();
-    assert!(preview(&check).contains("未发现 Gemini 4 模型"));
-    check.models.clear();
-    assert!(preview(&check).contains("上游未返回模型额度"));
-    check.endpoints[0].status = crate::quota::CheckStatus::NetworkError;
-    assert!(preview(&check).contains("上次查询失败"));
-}
-
-#[test]
-fn each_account_has_its_own_quota_bars_to_the_right_of_its_email() {
-    let mut app = app();
-    app.accounts[0].check = Some(gemini4_snapshot());
-    let mut second = gemini4_snapshot();
-    second.models.truncate(1);
-    second.models[0].display_name = "Gemini 4 Neon".into();
-    second.models[0].remaining_fraction = Some(0.81);
-    app.accounts[1].check = Some(second);
-    for width in [140, 110, 80, 70, 60] {
-        let screen = text(&app, width, 28);
-        let lines = screen.lines().collect::<Vec<_>>();
-        let header = lines
-            .iter()
-            .find(|line| line.contains("Gemini 4 剩余额度"))
-            .unwrap();
-        assert!(header.contains("邮箱") && !header.contains("别名"));
-        for (email, model, value) in [
-            ("personal@example.test", "Carbon", "42.0%"),
-            ("work@example.test", "Neon", "81.0%"),
+    app.accounts.truncate(1);
+    let mut check = account_quota_snapshot();
+    check.groups.clear();
+    let mut failed = check.clone();
+    failed.endpoints[0].operation = "retrieveUserQuotaSummary".into();
+    failed.endpoints[0].status = CheckStatus::NetworkError;
+    for snapshot in [None, Some(check), Some(failed)] {
+        app.accounts[0].check = snapshot;
+        let screen = text(&app, 110, 28);
+        for label in [
+            "Gemini 5h",
+            "Gemini 周额度",
+            "Claude & GPT 5h",
+            "Claude & GPT 周额度",
         ] {
-            let index = lines.iter().position(|line| line.contains(email)).unwrap();
-            let row = lines[index];
-            let x = row[..row.find(model).unwrap()].width();
-            assert!(
-                x >= row[..row.find(email).unwrap()].width() + email.width(),
-                "{row}"
-            );
-            assert!(row.contains(value), "{row}");
-            let bar = lines[index + 1];
-            assert_eq!(bar[..bar.find('━').unwrap()].width(), x, "{bar}");
+            let line = screen.lines().find(|l| l.contains(label)).unwrap();
+            assert!(line.contains('?') && line.contains("未知"));
         }
-        let first_row = lines
-            .iter()
-            .find(|line| line.contains("personal@example.test"))
-            .unwrap();
-        assert_eq!(first_row.contains("Argon"), width == 140);
-        assert!(!screen.contains("个人"));
+        assert!(!screen.contains("42.0%") && !screen.contains("Carbon"));
     }
 }
 
 #[test]
-fn narrow_account_list_keeps_email_and_details_with_the_bars_collapsed() {
+fn each_account_has_only_its_own_four_group_readings() {
     let mut app = app();
-    app.accounts[0].check = Some(gemini4_snapshot());
-    app.accounts[1].email.clear();
-    for width in [40, 30] {
+    app.accounts[0].check = Some(account_quota_snapshot());
+    let mut second = account_quota_snapshot();
+    for (bucket, fraction) in second
+        .groups
+        .iter_mut()
+        .flat_map(|g| &mut g.buckets)
+        .zip([0.81, 0.65, 0.13, 0.16])
+    {
+        bucket.remaining_fraction = Some(fraction);
+    }
+    app.accounts[1].check = Some(second);
+    for width in [140, 110, 80, 74, 60] {
+        let screen = text(&app, width, 28);
+        let lines: Vec<_> = screen.lines().collect();
+        for (email, values) in [
+            (
+                "personal@example.test",
+                ["84.0%", "25.0%", "33.0%", "66.0%"],
+            ),
+            ("work@example.test", ["81.0%", "65.0%", "13.0%", "16.0%"]),
+        ] {
+            let first = lines.iter().position(|l| l.contains(email)).unwrap();
+            let row = lines[first];
+            assert!(
+                row[..row.find("Gemini 5h").unwrap()].width()
+                    >= row[..row.find(email).unwrap()].width() + email.width()
+            );
+            let card = lines[first..first + 4].join("\n");
+            for value in values {
+                assert!(card.contains(value), "{card}");
+            }
+            for label in [
+                "Gemini 5h",
+                "Gemini 周",
+                "Claude & GPT 5h",
+                "Claude & GPT 周",
+            ] {
+                assert_eq!(card.matches(label).count(), 1, "{card}");
+            }
+        }
+        assert!(!screen.contains("Carbon") && !screen.contains("个人"));
+    }
+}
+
+#[test]
+fn narrow_cards_stack_all_four_bars_under_the_selected_email() {
+    for width in [70, 40, 30] {
+        let mut app = app();
+        app.accounts[0].check = Some(account_quota_snapshot());
+        app.accounts[1].email.clear();
         let screen = text(&app, width, 14);
-        let header = screen.lines().find(|line| line.contains("邮箱")).unwrap();
-        assert!(!header.contains("别名") && !header.contains("Gemini"));
-        assert!(screen.contains("personal@example.test") && screen.contains("未记录邮箱"));
-        assert!(!screen.contains("个人") && !screen.contains("work"));
+        let lines: Vec<_> = screen.lines().collect();
+        let first = lines.iter().position(|l| l.contains("› personal")).unwrap();
+        assert!(lines[first].contains("[CLI] [客户端]"), "{screen}");
+        if width == 30 {
+            assert!(lines[first].contains('…'));
+        } else {
+            assert!(lines[first].contains("personal@example.test"));
+        }
+        for (n, label) in [
+            "Gemini 5h",
+            "Gemini 周",
+            "Claude & GPT 5h",
+            "Claude & GPT 周",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(lines[first + n + 1].contains(label), "{screen}");
+        }
         assert!(!screen.contains("Carbon") && !screen.contains("42.0%"));
+        app.on_key(key(KeyCode::Down));
+        assert!(text(&app, width, 14).contains("未记录邮箱"));
     }
 }
 
@@ -1355,9 +1571,11 @@ fn scrolling_and_filtering_keep_the_selected_email_and_quota_together() {
     app.accounts = (1..=9)
         .map(|n| {
             let mut account = account(&format!("别名{n}"), &format!("user{n}@example.test"));
-            let mut check = gemini4_snapshot();
+            let mut check = account_quota_snapshot();
             check.models[0].display_name = format!("Gemini 4 型号{n}");
             check.models[0].remaining_fraction = Some(f64::from(n) / 10.0);
+            check.groups[0].buckets[0].remaining_fraction = Some(f64::from(n) / 10.0);
+            check.groups[0].buckets[1].remaining_fraction = Some(f64::from(n) / 20.0);
             account.check = Some(check);
             account
         })
@@ -1372,6 +1590,12 @@ fn scrolling_and_filtering_keep_the_selected_email_and_quota_together() {
             .find(|line| line.contains("› user9@"))
             .unwrap();
         assert!(selected.contains("90.0%"), "{screen}");
+        assert!(
+            screen
+                .lines()
+                .any(|line| line.contains("Gemini 周额度") && line.contains("45.0%")),
+            "{screen}"
+        );
     }
     app.on_key(key(KeyCode::Char('/')));
     app.paste("别名2");
@@ -1382,6 +1606,9 @@ fn scrolling_and_filtering_keep_the_selected_email_and_quota_together() {
         .find(|line| line.contains("› user2@"))
         .unwrap();
     assert!(selected.contains("20.0%") && !screen.contains("user9@"));
+    assert!(screen
+        .lines()
+        .any(|line| line.contains("Gemini 周额度") && line.contains("10.0%")));
     app.on_key(key(KeyCode::Enter));
     let Some(Dialog::Info { body, .. }) = &app.dialog else {
         panic!("缺少所选账号详情");
@@ -1391,9 +1618,9 @@ fn scrolling_and_filtering_keep_the_selected_email_and_quota_together() {
 }
 
 #[test]
-fn many_gemini4_models_have_a_bounded_preview_and_a_scrollable_catalog_on_narrow_screens() {
+fn large_catalog_stays_in_the_scrollable_model_dialog_on_narrow_screens() {
     let mut app = app();
-    let mut check = gemini4_snapshot();
+    let mut check = account_quota_snapshot();
     for index in 0..15 {
         check.models.push(crate::quota::ModelQuota {
             id: format!("gemini-4-more-{index}"),
@@ -1404,11 +1631,11 @@ fn many_gemini4_models_have_a_bounded_preview_and_a_scrollable_catalog_on_narrow
     }
     app.accounts[0].check = Some(check);
     let normal = text(&app, 120, 28);
-    assert!(normal.contains("另有"));
+    assert!(!normal.contains("中文型号") && !normal.contains("另有"));
     assert!(normal.contains("Enter 可用模型"));
     let narrow = text(&app, 40, 14);
     assert!(narrow.contains("Enter 可用模型"));
-    assert!(!narrow.contains("Gemini 4 剩余额度"));
+    assert!(!narrow.contains("Gemini 4 模型额度"));
     app.on_key(key(KeyCode::Enter));
     let Some(Dialog::Info { body, .. }) = &app.dialog else {
         panic!("缺少可用模型列表");

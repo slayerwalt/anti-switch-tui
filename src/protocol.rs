@@ -14,21 +14,20 @@ pub const PROJECT_KEY: &str = "antigravityUnifiedStateSync.enterprisePreferences
 pub const DB_KEYS: [&str; 3] = [OAUTH_KEY, USER_KEY, PROJECT_KEY];
 pub type Rows = BTreeMap<String, Option<String>>;
 
-#[derive(Clone)]
-enum Value {
+#[derive(Clone, Copy)]
+pub(crate) enum Value<'a> {
     Number(u64),
-    Bytes(Vec<u8>),
+    Bytes(&'a [u8]),
     Fixed,
 }
 
-#[derive(Clone)]
-struct Field {
-    number: u64,
-    value: Value,
-    encoded: Vec<u8>,
+pub(crate) struct Field<'a> {
+    pub number: u64,
+    pub value: Value<'a>,
+    encoded: &'a [u8],
 }
 
-fn varint(mut value: u64) -> Vec<u8> {
+pub(crate) fn varint(mut value: u64) -> Vec<u8> {
     let mut result = Vec::new();
     while value >= 128 {
         result.push((value as u8 & 127) | 128);
@@ -38,7 +37,7 @@ fn varint(mut value: u64) -> Vec<u8> {
     result
 }
 
-fn read_varint(input: &[u8], cursor: &mut usize) -> Result<u64> {
+pub(crate) fn read_varint(input: &[u8], cursor: &mut usize) -> Result<u64> {
     let mut value = 0_u64;
     for shift in (0..70).step_by(7) {
         let byte = *input
@@ -56,7 +55,7 @@ fn read_varint(input: &[u8], cursor: &mut usize) -> Result<u64> {
     bail!("客户端 Protobuf 登录记录整数无效。")
 }
 
-fn fields(input: &[u8]) -> Result<Vec<Field>> {
+pub(crate) fn fields(input: &[u8]) -> Result<Vec<Field<'_>>> {
     if input.len() > 8 * 1024 * 1024 {
         bail!("客户端登录记录超出允许大小。");
     }
@@ -83,7 +82,7 @@ fn fields(input: &[u8]) -> Result<Vec<Field>> {
                     .filter(|end| *end <= input.len())
                     .ok_or_else(|| anyhow!("客户端 Protobuf 登录记录被截断。"))?;
                 let value = if wire == 2 {
-                    Value::Bytes(input[cursor..end].to_vec())
+                    Value::Bytes(&input[cursor..end])
                 } else {
                     Value::Fixed
                 };
@@ -95,7 +94,7 @@ fn fields(input: &[u8]) -> Result<Vec<Field>> {
         result.push(Field {
             number,
             value,
-            encoded: input[start..cursor].to_vec(),
+            encoded: &input[start..cursor],
         });
     }
     Ok(result)
@@ -105,7 +104,7 @@ fn bytes(input: &[u8], number: u64) -> Result<Option<Vec<u8>>> {
     for field in fields(input)? {
         if field.number == number {
             return match field.value {
-                Value::Bytes(value) => Ok(Some(value)),
+                Value::Bytes(value) => Ok(Some(value.to_vec())),
                 _ => bail!("客户端登录记录的字段类型无效。"),
             };
         }
@@ -130,7 +129,7 @@ fn string(input: &[u8], number: u64) -> Result<String> {
         .map_err(|_| anyhow!("客户端登录记录包含无效文本。"))
 }
 
-fn blob(number: u64, value: &[u8]) -> Vec<u8> {
+pub(crate) fn blob(number: u64, value: &[u8]) -> Vec<u8> {
     let mut result = varint(number * 8 + 2);
     result.extend(varint(value.len() as u64));
     result.extend(value);
@@ -155,13 +154,13 @@ fn read_topic(topic: Option<&str>, sentinel: &str) -> Result<Option<Vec<u8>>> {
         let Value::Bytes(entry) = field.value else {
             bail!("客户端登录 Topic 的数据类型无效。");
         };
-        if string(&entry, 1)? != sentinel {
+        if string(entry, 1)? != sentinel {
             continue;
         }
         if found.is_some() {
             bail!("客户端登录 Topic 含有重复的身份条目，请先修复客户端登录状态。");
         }
-        let row = bytes(&entry, 2)?.ok_or_else(|| anyhow!("客户端登录记录缺少 Row。"))?;
+        let row = bytes(entry, 2)?.ok_or_else(|| anyhow!("客户端登录记录缺少 Row。"))?;
         let encoded = string(&row, 1)?;
         if encoded.is_empty() {
             bail!("客户端登录记录缺少凭据数据。");
@@ -178,7 +177,7 @@ fn replace_topic(topic: Option<&str>, sentinel: &str, payload: Option<&[u8]>) ->
     if let Some(topic) = topic.filter(|s| !s.is_empty()) {
         for field in fields(&decode(topic)?)? {
             let remove = if field.number == 1 {
-                let Value::Bytes(ref entry) = field.value else {
+                let Value::Bytes(entry) = field.value else {
                     bail!("客户端登录 Topic 的数据类型无效。");
                 };
                 string(entry, 1)? == sentinel

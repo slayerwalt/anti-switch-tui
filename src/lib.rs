@@ -9,6 +9,7 @@ pub mod service;
 pub mod store;
 pub mod switcher;
 pub mod tui;
+pub mod weekly;
 
 #[cfg(test)]
 pub mod test_support {

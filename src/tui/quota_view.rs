@@ -1,61 +1,10 @@
 //! Presentation of cached quota values. No client or network operations live here.
 use std::collections::BTreeMap;
 
-use crate::quota::{AccountCheck, CheckStatus, ModelQuota};
-
-pub(super) fn is_gemini4(model: &ModelQuota) -> bool {
-    let id = model.id.trim().to_ascii_lowercase();
-    let id = id.strip_prefix("models/").unwrap_or(&id);
-    if let Some(version) = id.strip_prefix("gemini-") {
-        if let Some(matches) = major_four(version, true) {
-            // A clear numeric ID wins over a contradictory display name.
-            return matches;
-        }
-    }
-    let name = model.display_name.to_lowercase();
-    for (position, _) in name.match_indices("gemini") {
-        if position > 0
-            && name[..position]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphanumeric)
-        {
-            continue;
-        }
-        if let Some(matches) = major_four(name[position + 6..].trim_start(), false) {
-            return matches;
-        }
-    }
-    false
-}
-
-fn major_four(value: &str, id: bool) -> Option<bool> {
-    let count = value.bytes().take_while(u8::is_ascii_digit).count();
-    if count == 0 {
-        return None;
-    }
-    if &value[..count] != "4" {
-        return Some(false);
-    }
-    let mut tail = &value[count..];
-    while let Some(minor) = tail.strip_prefix('.') {
-        let digits = minor.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 {
-            return Some(false);
-        }
-        tail = &minor[digits..];
-    }
-    Some(
-        tail.is_empty()
-            || if id {
-                tail.starts_with('-')
-            } else {
-                tail.chars().next().is_some_and(|c| {
-                    c.is_whitespace() || matches!(c, '-' | '_' | '(' | '[' | '/' | ':')
-                })
-            },
-    )
-}
+use crate::quota::{
+    percentage, reset_time, AccountCheck, CheckStatus, ModelQuota, QuotaBucket, QuotaGroup,
+    QuotaWindow,
+};
 
 // Only depth suffixes are interchangeable for this presentation. Routing modes
 // such as -thinking/-tiered/@default, version suffixes and namespaces stay intact.
@@ -105,103 +54,6 @@ fn group_model(base: &str, members: &[&ModelQuota]) -> ModelQuota {
     model
 }
 
-pub(super) struct DisplayGroup {
-    pub short: String,
-    pub(super) minimum: Option<f64>,
-    maximum: Option<f64>,
-    count: usize,
-    unknown: usize,
-    disabled: usize,
-    resets: Vec<String>,
-    compact_reset: String,
-}
-
-impl DisplayGroup {
-    fn new(base: &str, members: &[&ModelQuota]) -> Self {
-        let display = group_model(base, members);
-        let mut minimum: Option<f64> = None;
-        let mut maximum: Option<f64> = None;
-        let mut unknown = 0;
-        let mut resets = Vec::new();
-        for model in members {
-            if let Some(value) = valid_fraction(model.remaining_fraction) {
-                minimum = Some(minimum.map_or(value, |minimum| minimum.min(value)));
-                maximum = Some(maximum.map_or(value, |maximum| maximum.max(value)));
-            } else {
-                unknown += 1;
-            }
-            let reset = model.display_reset();
-            if !resets.contains(&reset) {
-                resets.push(reset);
-            }
-        }
-        let compact_reset = display
-            .reset_time
-            .as_deref()
-            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-            .map(|value| {
-                value
-                    .with_timezone(&chrono::Utc)
-                    .format("%m-%d %H:%M UTC")
-                    .to_string()
-            })
-            .unwrap_or_else(|| display.display_reset());
-        Self {
-            short: short_name(&display.label()),
-            minimum,
-            maximum,
-            count: members.len(),
-            unknown,
-            disabled: members.iter().filter(|model| model.disabled).count(),
-            resets,
-            compact_reset,
-        }
-    }
-
-    fn has_range(&self) -> bool {
-        self.minimum != self.maximum
-    }
-
-    pub fn has_differences(&self) -> bool {
-        self.has_range()
-            || (self.unknown > 0 && self.unknown < self.count)
-            || (self.disabled > 0 && self.disabled < self.count)
-            || self.resets.len() > 1
-    }
-
-    pub fn preview_value(&self) -> String {
-        let value = if self.has_range() {
-            format!("{}–{}", percentage(self.minimum), percentage(self.maximum))
-        } else {
-            percentage(self.minimum)
-        };
-        let unknown = if self.unknown > 0 && self.unknown < self.count {
-            " ?"
-        } else {
-            ""
-        };
-        let disabled = match self.disabled {
-            0 => "",
-            n if n == self.count => "禁用 ",
-            _ => "部禁 ",
-        };
-        format!("{disabled}{value}{unknown}")
-    }
-
-    pub fn reset(&self, compact: bool) -> String {
-        if self.resets.len() > 1 {
-            "各档不同".into()
-        } else if compact {
-            self.compact_reset.clone()
-        } else {
-            self.resets
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "未知".into())
-        }
-    }
-}
-
 fn grouped<'a>(
     models: impl IntoIterator<Item = &'a ModelQuota>,
 ) -> Vec<(&'a str, Vec<&'a ModelQuota>)> {
@@ -225,45 +77,93 @@ fn grouped<'a>(
     groups
 }
 
-pub(super) fn models(check: &AccountCheck) -> impl ExactSizeIterator<Item = DisplayGroup> + '_ {
-    grouped(check.models.iter().filter(|model| is_gemini4(model)))
-        .into_iter()
-        .map(|(base, members)| DisplayGroup::new(base, &members))
+pub(super) struct QuotaBar {
+    pub label: &'static str,
+    pub fraction: Option<f64>,
+    pub value: String,
+    pub resets: Option<[String; 2]>,
 }
 
-fn valid_fraction(value: Option<f64>) -> Option<f64> {
-    value.filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-}
+const SHARED_BUCKETS: [(&str, &str); 4] = [
+    ("gemini-5h", "Gemini 5h"),
+    ("gemini-weekly", "Gemini 周额度"),
+    ("3p-5h", "Claude & GPT 5h"),
+    ("3p-weekly", "Claude & GPT 周额度"),
+];
 
-pub(super) fn percentage(value: Option<f64>) -> String {
-    match valid_fraction(value) {
-        None => "未知".into(),
-        Some(0.0) => "0.0%".into(),
-        Some(value) if value < 0.001 => "<0.1%".into(),
-        Some(value) => format!("{:.1}%", value * 100.0),
+fn shared_group(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "gemini" | "gemini models" | "gemini 模型" => Some("gemini"),
+        "3p"
+        | "claude and gpt models"
+        | "claude and gpt"
+        | "claude & gpt models"
+        | "claude & gpt"
+        | "other models"
+        | "其他模型" => Some("3p"),
+        _ => None,
     }
 }
 
-fn short_name(name: &str) -> String {
-    let lower = name.to_ascii_lowercase();
-    [
-        "gemini 4-",
-        "gemini-4-",
-        "gemini4-",
-        "gemini 4 ",
-        "gemini4 ",
-    ]
-    .iter()
-    .find_map(|prefix| {
-        lower
-            .starts_with(prefix)
-            .then(|| name[prefix.len()..].trim())
+fn unique_enabled<'a>(buckets: impl Iterator<Item = &'a QuotaBucket>) -> Option<&'a QuotaBucket> {
+    let mut enabled = buckets.filter(|bucket| !bucket.disabled);
+    let first = enabled.next()?;
+    enabled.next().is_none().then_some(first)
+}
+
+fn shared_bucket<'a>(groups: &'a [QuotaGroup], id: &str) -> Option<&'a QuotaBucket> {
+    let (family, suffix) = id.split_once('-')?;
+    let window = QuotaWindow::from_label(suffix)?;
+    let mut exact = groups
+        .iter()
+        .flat_map(|g| &g.buckets)
+        .filter(|b| b.id.trim().eq_ignore_ascii_case(id))
+        .peekable();
+    if exact.peek().is_some() {
+        return unique_enabled(exact.filter(|b| b.period() == Some(window)));
+    }
+    // Older responses may identify only the group and window. An independent
+    // model-specific bucket is never a substitute for a shared bucket.
+    unique_enabled(
+        groups
+            .iter()
+            .filter(|g| shared_group(&g.name) == Some(family))
+            .flat_map(|g| &g.buckets)
+            .filter(|b| {
+                (b.id.trim().is_empty() || QuotaWindow::from_label(&b.id).is_some())
+                    && b.period() == Some(window)
+            }),
+    )
+}
+
+pub(super) fn shared_bars(check: Option<&AccountCheck>) -> [QuotaBar; 4] {
+    SHARED_BUCKETS.map(|(id, label)| {
+        let bucket = check.and_then(|check| shared_bucket(&check.groups, id));
+        let fraction = bucket
+            .and_then(|b| b.remaining_fraction)
+            .filter(|n| n.is_finite() && (0.0..=1.0).contains(n));
+        let resets = bucket
+            .and_then(|b| b.reset_time.as_deref())
+            .filter(|raw| !raw.trim().is_empty())
+            .map(|raw| {
+                let full = reset_time(Some(raw));
+                let compact = chrono::DateTime::parse_from_rfc3339(raw)
+                    .ok()
+                    .map(|t| {
+                        t.with_timezone(&chrono::Utc)
+                            .format("%m-%d %H:%M UTC")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| full.clone());
+                [full, compact]
+            });
+        QuotaBar {
+            label,
+            fraction,
+            value: percentage(fraction),
+            resets,
+        }
     })
-    .or_else(|| lower.starts_with("gemini ").then(|| name[7..].trim()))
-    .or_else(|| lower.starts_with("gemini-").then(|| name[7..].trim()))
-    .filter(|name| !name.is_empty())
-    .unwrap_or(name)
-    .to_string()
 }
 
 pub(super) fn available_model_list(check: Option<&AccountCheck>) -> String {
@@ -320,92 +220,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gemini4_family_matching_is_explicit_and_does_not_mix_generations() {
-        for id in [
-            "gemini-4",
-            "gemini-4-flash",
-            "gemini-4.1-pro",
-            "models/gemini-4.0-flash",
-        ] {
-            assert!(
-                is_gemini4(&ModelQuota {
-                    id: id.into(),
-                    ..Default::default()
-                }),
-                "{id}"
-            );
-        }
-        for name in ["Gemini 4", "Gemini4 Flash", "Google Gemini 4.1 Pro"] {
-            assert!(
-                is_gemini4(&ModelQuota {
-                    id: "opaque-catalog-id".into(),
-                    display_name: name.into(),
-                    ..Default::default()
-                }),
-                "{name}"
-            );
-        }
-        for name in [
-            "Gemini 3",
-            "Gemini 5 Pro",
-            "Gemini40 Flash",
-            "Gemini 40",
-            "NotGemini4",
-            "Gemini4x",
-        ] {
-            assert!(
-                !is_gemini4(&ModelQuota {
-                    display_name: name.into(),
-                    ..Default::default()
-                }),
-                "{name}"
-            );
-        }
-        for id in ["gemini-3-flash", "gemini-5", "gemini-40-pro", "gemini-4x"] {
-            assert!(
-                !is_gemini4(&ModelQuota {
-                    id: id.into(),
-                    display_name: "Gemini 4".into(),
-                    ..Default::default()
-                }),
-                "{id}"
-            );
-        }
-    }
-
-    #[test]
-    fn absent_zero_disabled_and_tiny_positive_quota_are_not_conflated() {
-        assert_eq!(percentage(None), "未知");
-        assert_eq!(percentage(Some(0.0)), "0.0%");
-        assert_eq!(percentage(Some(0.000_001)), "<0.1%");
-        assert_eq!(percentage(Some(0.42)), "42.0%");
-        assert_eq!(percentage(Some(f64::NAN)), "未知");
-        assert_eq!(percentage(Some(1.2)), "未知");
+    fn shared_slots_use_exact_ids_before_group_labels_and_ignore_independent_buckets() {
+        let check = serde_json::from_value(serde_json::json!({"groups":[
+            {"name":"Gemini Models", "buckets":[
+                {"id":"gemini-argon-wtu-weekly","remaining_fraction":0.13},
+                {"window":"weekly","remaining_fraction":0.88},
+                {"id":"GEMINI-WEEKLY","remaining_fraction":0.943,"reset_time":"2026-12-08T14:41:57+08:00"}
+            ]},
+            {"name":"其他模型","buckets":[
+                {"id":"weekly","remaining_fraction":0.77},
+                {"id":"3p-weekly","disabled":true,"remaining_fraction":1.0},
+                {"id":"3p-5h","remaining_fraction":0.000001}
+            ]},
+            {"name":"上游重命名的分组","buckets":[{"id":"gemini-5h","remaining_fraction":0.0}]}
+        ]})).unwrap();
+        let bars = shared_bars(Some(&check));
         assert_eq!(
-            DisplayGroup::new(
-                "fixture",
-                &[&ModelQuota {
-                    disabled: true,
-                    remaining_fraction: Some(0.57),
-                    ..Default::default()
-                }]
-            )
-            .preview_value(),
-            "禁用 57.0%"
+            bars.each_ref().map(|b| b.value.as_str()),
+            ["0.0%", "94.3%", "<0.1%", "未知"]
         );
+        let resets = bars[1].resets.as_ref().unwrap();
+        assert_eq!(resets[0], "2026-12-08 06:41:57 UTC");
+        assert_eq!(resets[1], "12-08 06:41 UTC");
+        assert!(shared_bars(None).iter().all(|b| b.fraction.is_none()));
     }
 
     #[test]
-    fn model_titles_and_reset_strings_reuse_safe_quota_display() {
-        let model = ModelQuota {
-            id: "gemini-4-flash".into(),
-            display_name: "Gemini 4 1//TITLE_SECRET_CANARY".into(),
-            reset_time: Some("ya29.RESET_SECRET_CANARY".into()),
-            ..Default::default()
-        };
-        let view = DisplayGroup::new(&model.id, &[&model]);
-        assert!(!view.short.contains("TITLE_SECRET_CANARY"));
-        assert!(!view.reset(false).contains("RESET_SECRET_CANARY"));
+    fn unambiguous_group_and_window_can_supply_missing_ids() {
+        let mut check: AccountCheck = serde_json::from_value(serde_json::json!({"groups":[
+            {"name":"GEMINI MODELS", "buckets":[
+                {"window":"FIVE_HOURS","remaining_fraction":1.0},
+                {"id":"gemini-argon-wtu-weekly","window":"weekly","remaining_fraction":0.33}
+            ]},
+            {"name":"Claude and GPT models","buckets":[
+                {"id":"5h","remaining_fraction":0.2},
+                {"window":"5h","remaining_fraction":0.8},
+                {"id":"7_days","remaining_fraction":0.7}
+            ]},
+            {"name":"独立模型分组","buckets":[{"id":"weekly","remaining_fraction":1.0}]}
+        ]}))
+        .unwrap();
+        for name in ["Claude and GPT models", "Claude & GPT", "其他模型"] {
+            check.groups[1].name = name.into();
+            let bars = shared_bars(Some(&check));
+            assert_eq!(bars[3].label, "Claude & GPT 周额度");
+            assert_eq!(bars.map(|b| b.fraction), [Some(1.0), None, None, Some(0.7)]);
+        }
+        assert!(check.weekly_detail().contains("[7_days]  剩余 70.0%"));
+    }
+
+    #[test]
+    fn conflicting_or_missing_readings_remain_unknown() {
+        let check = serde_json::from_value(serde_json::json!({
+            "models":[{"id":"gemini-4-carbon","remaining_fraction":1.0}],
+            "groups":[{"name":"Gemini", "buckets":[
+                {"id":"gemini-5h","window":"weekly","remaining_fraction":0.6},
+                {"id":"gemini-weekly","remaining_fraction":0.5},
+                {"id":"gemini-weekly","remaining_fraction":0.1},
+                {"id":"3p-5h","reset_time":"ya29.HIDDEN_CANARY"},
+                {"id":"3p-weekly","remaining_fraction":null}
+            ]}]
+        }))
+        .unwrap();
+        let bars = shared_bars(Some(&check));
+        assert!(bars.iter().all(|bar| bar.value == "未知"));
+        assert!(bars.iter().all(|bar| bar
+            .resets
+            .iter()
+            .flatten()
+            .all(|r| !r.contains("HIDDEN_CANARY"))));
+        for (raw, expected) in [
+            (Some(-0.0), "0.0%"),
+            (Some(f64::NAN), "未知"),
+            (Some(1.2), "未知"),
+        ] {
+            assert_eq!(percentage(raw), expected);
+        }
     }
 
     #[test]
@@ -464,15 +354,9 @@ mod tests {
             .iter()
             .map(|m| m.id.clone())
             .collect::<Vec<_>>();
-        let groups: Vec<_> = models(&check).collect();
+        let groups = grouped(check.models.iter());
         assert_eq!(groups.len(), 3);
-        assert_eq!(
-            groups.iter().map(|g| g.short.as_str()).collect::<Vec<_>>(),
-            ["Carbon", "Argon", "Hydrogen"]
-        );
-        assert_eq!(groups[0].count, 3);
-        assert!(!groups[0].has_differences());
-        assert_eq!(groups[0].preview_value(), "42.0%");
+        assert_eq!(groups[0].1.len(), 3);
         assert_eq!(
             available_model_list(Some(&check)),
             "Gemini 4 Carbon\nGemini 4 Argon\nGemini 4 Hydrogen"
@@ -528,39 +412,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(grouped(check.models.iter()).len(), 6);
-        assert_eq!(models(&check).len(), 5); // Numeric Gemini 5 ID wins over the label.
         let nameless = [
             quota("", "Gemini 4 Same", None),
             quota("", "Gemini 4 Same", None),
         ];
         assert_eq!(grouped(nameless.iter()).len(), 2);
-    }
-
-    #[test]
-    fn differing_depths_preserve_range_unknown_reset_and_disabled_state_in_one_row() {
-        let mut high = quota("gemini-4-carbon-high", "Gemini 4 Carbon (High)", Some(0.8));
-        high.disabled = true;
-        high.reset_time = Some("2033-06-02T08:00:00Z".into());
-        let mut unknown = quota("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)", None);
-        unknown.reset_time = None;
-        let check = AccountCheck {
-            models: vec![
-                quota("gemini-4-carbon-low", "Gemini 4 Carbon (Low)", Some(0.2)),
-                high,
-                unknown,
-            ],
-            ..Default::default()
-        };
-        let groups: Vec<_> = models(&check).collect();
-        assert_eq!(groups.len(), 1);
-        let group = &groups[0];
-        assert_eq!(group.minimum, Some(0.2));
-        assert_eq!(group.maximum, Some(0.8));
-        assert_eq!(group.unknown, 1);
-        assert!(group.has_differences());
-        assert_eq!(group.preview_value(), "部禁 20.0%–80.0% ?");
-        assert!(group.reset(true).contains("不同"));
-        assert_eq!(available_model_list(Some(&check)), "Gemini 4 Carbon");
     }
 
     #[test]
@@ -580,36 +436,23 @@ mod tests {
     }
 
     #[test]
-    fn grouped_unknown_zero_tiny_and_redacted_values_remain_distinct() {
-        let mut check = AccountCheck {
+    fn catalog_names_and_ids_stay_redacted_when_grouping_depths() {
+        let check = AccountCheck {
             models: vec![
-                quota("gemini-4-carbon-high", "Gemini 4 中文碳模型 (High)", None),
-                quota("gemini-4-carbon-low", "Gemini 4 中文碳模型 (Low)", None),
+                quota(
+                    "1//ID_GROUP_CANARY-high",
+                    "Gemini 4 1//NAME_GROUP_CANARY (High)",
+                    Some(0.5),
+                ),
+                quota(
+                    "1//ID_GROUP_CANARY-low",
+                    "Gemini 4 1//NAME_GROUP_CANARY (Low)",
+                    None,
+                ),
             ],
             ..Default::default()
         };
-        assert!(models(&check)
-            .next()
-            .unwrap()
-            .preview_value()
-            .contains("未知"));
-        check.models[0].remaining_fraction = Some(0.0);
-        let mixed = models(&check).next().unwrap().preview_value();
-        assert!(mixed.contains("0.0%") && mixed.contains('?'));
-        assert!(!mixed.contains("耗尽"));
-        check.models[0].remaining_fraction = Some(0.000_001);
-        let tiny = models(&check).next().unwrap().preview_value();
-        assert!(tiny.contains("<0.1%") && tiny.contains('?') && !tiny.contains("耗尽"));
-        for model in &mut check.models {
-            model.id = model.id.replace("carbon", "1//ID_GROUP_CANARY");
-            model.display_name = "Gemini 4 1//NAME_GROUP_CANARY (High)".into();
-            model.reset_time = Some("ya29.RESET_GROUP_CANARY".into());
-        }
         let details = available_model_list(Some(&check));
-        let preview = models(&check).next().unwrap();
-        for canary in ["ID_GROUP_CANARY", "NAME_GROUP_CANARY", "RESET_GROUP_CANARY"] {
-            assert!(!details.contains(canary));
-            assert!(!preview.short.contains(canary) && !preview.reset(false).contains(canary));
-        }
+        assert!(!details.contains("ID_GROUP_CANARY") && !details.contains("NAME_GROUP_CANARY"));
     }
 }

@@ -370,6 +370,7 @@ mod tests {
     fn normalized_account_roundtrip_and_relative_expiry_stays_unknown() {
         let original = sample();
         let account = Account {
+            weekly_history: vec![],
             check: None,
             name: "工作".into(),
             credential: original,

@@ -72,12 +72,22 @@ with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
             {"id": "off", "display_name": "DisabledFixture", "remaining_fraction": 0.9, "disabled": True},
             {"id": "empty", "display_name": "ExhaustedFixture", "remaining_fraction": 0.0},
         ],
-        "groups": [], "endpoints": [{"operation": "fetchAvailableModels", "status": "ok", "detail": "合成查询"}], "probe": None,
+        "groups": [{"name": "Gemini", "buckets": [{"id": "gemini-5h", "remaining_fraction": 0.82}, {
+            "id": "gemini-weekly", "window": "WEEKLY", "remaining_fraction": 0.91,
+            "weekly_estimate": {"total_tokens": 52_500_000, "remaining_tokens": 47_775_000,
+                                "total_usd": 130.0, "remaining_usd": 118.3,
+                                "observed_requests": 3, "observed_fraction": 0.06},
+        }]}, {"name": "Claude and GPT models", "buckets": [
+            {"id": "3p-5h", "remaining_fraction": 0.35}, {"id": "3p-weekly", "remaining_fraction": 0.66},
+        ]}], "endpoints": [{"operation": "retrieveUserQuotaSummary", "status": "ok", "detail": "合成查询"}], "probe": None,
     }
     stored["accounts"]["beta"]["check"] = {
         **stored["accounts"]["alpha"]["check"],
         "models": [{"id": "gemini-4-neon", "display_name": "Gemini 4 Neon",
-                    "remaining_fraction": 0.81, "reset_time": None, "disabled": False}],
+                    "remaining_fraction": 1.0, "reset_time": "2026-12-02T09:56:00Z", "disabled": False}],
+        "groups": [{"name": "Gemini Models", "buckets": [{"id": "gemini-5h", "remaining_fraction": 1.0}, {
+            "id": "gemini-weekly", "remaining_fraction": 0.943, "reset_time": "2026-12-08T06:41:57Z",
+        }]}],
     }
     store_path.write_text(json.dumps(stored))
 
@@ -120,6 +130,8 @@ with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
 
     try:
         wait_for(lambda: b"beta@example.test" in visible_bytes(), "初始账号列表显示邮箱")
+        wait_for(lambda: "alpha@example.test[CLI][客户端]".encode() in visible_bytes().replace(b" ", b""),
+                 "已登录账号同时显示 CLI 和客户端标签")
         assert b"anti-switch" in captured
         for removed in ("文件导入", "导出"):
             assert removed.encode() not in visible_bytes(), f"已移除功能仍显示：{removed}"
@@ -129,12 +141,14 @@ with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
         for removed in ("文件导入", "导出账号"):
             assert removed.encode() not in visible_bytes(), "已移除快捷键仍打开弹层"
         wait_for(
-            lambda: "Gemini4剩余额度".encode() in visible_bytes().replace(b" ", b"")
-            and all(value in visible_bytes() for value in (b"42.0%", b"57.0%", b"81.0%")),
-            "两个账号同时显示各自的 Gemini 4 额度",
+            lambda: all(label.encode() in visible_bytes().replace(b" ", b"")
+                        for label in ("Gemini5h", "Gemini周额度", "Claude&GPT5h", "Claude&GPT周额度"))
+            and all(value in visible_bytes() for value in (b"82.0%", b"35.0%", b"66.0%", b"100.0%", b"91.0%", b"94.3%")),
+            "各账号按 Gemini 和 Claude & GPT 显示四项共享额度",
         )
-        assert b"ClaudeFixture" not in visible_bytes().replace(b" ", b""), "其他模型不应出现在默认额度视图"
-        assert b"claude-fixture" not in visible_bytes(), "其他模型 ID 不应出现在默认视图"
+        assert all(value not in visible_bytes() for value in (b"Carbon", b"Argon", b"42.0%", b"57.0%")), "列表仍展示单个模型的额度"
+        assert b"ClaudeFixture" not in visible_bytes().replace(b" ", b""), "账号概览出现单个模型名称"
+        assert b"claude-fixture" not in visible_bytes(), "账号概览出现单个模型 ID"
         assert "━".encode() in visible_bytes() and "┄".encode() in visible_bytes(), "账号右侧应同时显示进度条和百分比"
         start = len(captured)
         os.write(master, b"\r")
@@ -147,6 +161,24 @@ with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
         os.write(master, b"\x1b")
         time.sleep(0.15)
         assert json.loads(store_path.read_text()) == stored, "查看模型列表不应写入账号库"
+        start = len(captured)
+        os.write(master, b"w")
+        wait_for(lambda: b"130.00" in visible_bytes(start) and b"118.30" in visible_bytes(start),
+                 "周额度显示整周和剩余参考金额")
+        assert b"91.0%" in visible_bytes(start), "周额度缺少接口返回的剩余比例"
+        os.write(master, b"\x1b")
+        time.sleep(0.15)
+        assert json.loads(store_path.read_text()) == stored, "查看周额度不应写入账号库"
+        os.write(master, b"j")
+        time.sleep(0.1)
+        start = len(captured)
+        os.write(master, b"w")
+        wait_for(lambda: b"gemini-weekly" in visible_bytes(start) and b"94.3%" in visible_bytes(start),
+                 "第二个账号弹窗中的周剩余比例与主页一致")
+        os.write(master, b"\x1b")
+        time.sleep(0.1)
+        os.write(master, b"k")
+        time.sleep(0.1)
         os.write(master, b"v")
         wait_for(lambda: "手动模型测活".encode() in visible_bytes(), "手动测活入口")
         wait_for(lambda: b"fixture-flash" in visible_bytes(), "缓存模型预填")
@@ -202,6 +234,8 @@ with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
         start = len(captured)
         os.write(master, b"\tkkk\r")
         wait_for(lambda: "可用模型".encode() in visible_bytes(start), "从诊断页返回账号页")
+        wait_for(lambda: "beta@example.test[CLI][客户端]".encode() in visible_bytes(start).replace(b" ", b""),
+                 "切换后两个登录标签随回读结果移至目标账号")
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 14, 42, 0, 0))
         child.send_signal(signal.SIGWINCH)
         time.sleep(0.15)
@@ -223,7 +257,7 @@ with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
         assert b"synthetic-refresh" not in visible_bytes(), "界面泄露了 refresh token"
         assert b"synthetic-access" not in visible_bytes(), "界面泄露了 access token"
         (ROOT / "last-session.ansi").write_bytes(captured)
-        print("通过：各账号右侧额度条、思考档位合并、Enter 可用模型清单、手动测活与取消、RT 遮罩粘贴与取消、s 切换、代理设置与清除、诊断、帮助、窄窗口和终端恢复。")
+        print("通过：各账号四条分组额度、Enter 可用模型清单、w 周额度估算、手动测活与取消、RT 遮罩粘贴与取消、s 切换、代理设置与清除、诊断、帮助、窄窗口和终端恢复。")
     except BaseException:
         (ROOT / "last-failed-session.ansi").write_bytes(captured)
         raise
