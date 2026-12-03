@@ -25,7 +25,23 @@ git push origin v0.1.5
 
 打包脚本将仓库根目录的 `README.md` 原样收入压缩包。发布前确认其中只有最终用户需要的说明。[打包脚本](../scripts/package_release.py)
 
-OAuth 客户端参数由最终用户在运行时设置，发布构建和测试均无需真实客户端凭据。测试使用合成参数和模拟传输。
+### 为 RT 导入预置桌面 OAuth 客户端
+
+要发行用户只需粘贴 RT 的安装包，维护者在编译时提供与该 RT 原授权匹配、且获准随应用分发的桌面客户端参数。预置值可以从发行程序中读取。保密的服务端凭据和用户 RT 不适用于这些变量。
+
+| 发行包支持的客户端 | 构建环境中的 ID | 构建环境中的密钥 |
+| --- | --- | --- |
+| 通用 | `ANTI_SWITCH_BUNDLED_OAUTH_CLIENT_ID` | `ANTI_SWITCH_BUNDLED_OAUTH_CLIENT_SECRET` |
+| GCP / Vertex AI | `ANTI_SWITCH_BUNDLED_OAUTH_GCP_CLIENT_ID` | `ANTI_SWITCH_BUNDLED_OAUTH_GCP_CLIENT_SECRET` |
+
+按需配置其中一组或两组，每组 ID 与密钥成对提供。将选定的变量导出到执行 `cargo build` 的本地环境即可打包。例如，已安装 musl 工具链时，在仓库根目录运行以下命令即可生成本地安装包。
+
+```bash
+CARGO_TARGET_DIR=temp/target CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc cargo build --locked --release --target x86_64-unknown-linux-musl
+python3 scripts/package_release.py v0.1.7 temp/target/x86_64-unknown-linux-musl/release/anti-switch
+```
+
+GitHub 发布工作流在编译步骤从同名 Actions secrets 读取这四项，便于在日志中遮罩参数。每个新版本都需要相应的构建配置。新终端里清除运行时 OAuth 覆盖后，发行程序的 `doctor` 会列出已配置的客户端类型。未预置的构建也支持完整的运行时配置。运行时设置按客户端类型成对覆盖，仅设置一半会报错。测试使用合成参数和模拟传输。
 
 ## 周额度估算参考
 

@@ -90,31 +90,65 @@ impl Service {
             .collect()
     }
 
+    /// An empty alias selects the saved identity or a new name based on the local login.
     pub fn save_current(&self, name: &str, target: Target, replace: bool) -> Result<String> {
-        account::validate_name(name)?;
+        if !name.is_empty() {
+            account::validate_name(name)?;
+        } else if replace {
+            bail!("要覆盖同名账号，请先指定账号别名。");
+        }
         let store = self.store();
         let _lock = store.lock()?;
         let mut state = store.load()?;
         if state.accounts.contains_key(name) && !replace {
             bail!("账号 {name} 已存在；覆盖时请明确使用 --replace。");
         }
-        let credential = platform::capture(&self.config, target)?;
-        let history = state
+        let mut credential = platform::capture(&self.config, target)?;
+        let name = if name.is_empty() {
+            local_login_name(&state, &credential)?
+        } else {
+            name.to_owned()
+        };
+        let saved_at = chrono::Utc::now().timestamp();
+        if let Some(old) = state
             .accounts
-            .get_mut(name)
+            .get_mut(&name)
             .filter(|old| old.credential.same_account(&credential))
-            .map(|old| std::mem::take(&mut old.weekly_history))
-            .unwrap_or_default();
-        state.accounts.insert(
-            name.into(),
-            Account {
-                weekly_history: history,
-                check: None,
-                name: name.into(),
-                credential,
-                saved_at: chrono::Utc::now().timestamp(),
-            },
-        );
+        {
+            if replace {
+                old.check = None;
+            } else if credential.refresh_token == old.credential.refresh_token {
+                // A local login can contain only the refresh token. Keep the
+                // usable metadata already saved for that same authorization.
+                if credential.email.is_empty() {
+                    credential.email.clone_from(&old.credential.email);
+                }
+                if credential.oauth_client_key.is_none() {
+                    credential
+                        .oauth_client_key
+                        .clone_from(&old.credential.oauth_client_key);
+                }
+                if credential.access_token.is_empty() && !old.credential.access_token.is_empty() {
+                    credential
+                        .access_token
+                        .clone_from(&old.credential.access_token);
+                    credential.expires_at = old.credential.expires_at;
+                }
+            }
+            old.credential = credential;
+            old.saved_at = saved_at;
+        } else {
+            state.accounts.insert(
+                name.clone(),
+                Account {
+                    weekly_history: Vec::new(),
+                    check: None,
+                    name: name.clone(),
+                    credential,
+                    saved_at,
+                },
+            );
+        }
         store.write(&state)?;
         Ok(format!("已保存当前 {} 账号为 {name}。", target.label()))
     }
@@ -139,7 +173,7 @@ impl Service {
     }
 
     #[cfg(test)]
-    fn import_rt_using(
+    pub(crate) fn import_rt_using(
         &self,
         input: &str,
         name: Option<&str>,
@@ -264,7 +298,7 @@ impl Service {
                 }
                 let alias = match name {
                     Some(name) => name.to_string(),
-                    None => default_rt_name(&state, &credential.email)?,
+                    None => default_account_name(&state, &credential.email)?,
                 };
                 account::validate_name(&alias)?;
                 let existed = state.accounts.contains_key(&alias);
@@ -512,7 +546,9 @@ impl Service {
     }
 
     pub fn doctor(&self) -> Vec<CheckItem> {
-        platform::diagnose(&self.config)
+        let mut checks = platform::diagnose(&self.config);
+        checks.push(oauth::client_check());
+        checks
     }
 }
 
@@ -619,14 +655,37 @@ fn check_failure(message: String) -> AccountCheck {
     }
 }
 
-fn default_rt_name(state: &crate::model::AccountStore, email: &str) -> Result<String> {
+fn local_login_name(state: &crate::model::AccountStore, login: &Credential) -> Result<String> {
+    let same_token = |account: &Account| account.credential.refresh_token == login.refresh_token;
+    let has_token_match = state.accounts.values().any(same_token);
+    let has_email = account::is_email(&login.email);
+    let mut matching = state.accounts.values().filter(|account| {
+        if has_token_match {
+            same_token(account)
+        } else {
+            has_email && account.credential.email.eq_ignore_ascii_case(&login.email)
+        }
+    });
+    let Some(account) = matching.next() else {
+        return default_account_name(state, &login.email);
+    };
+    if !account.credential.same_account(login) {
+        bail!("本机登录的邮箱与相同凭据的已保存账号不一致，请核对账号。");
+    }
+    if matching.next().is_some() {
+        bail!("此登录已有多个别名，请指定要更新的别名并启用覆盖。");
+    }
+    Ok(account.name.clone())
+}
+
+fn default_account_name(state: &crate::model::AccountStore, email: &str) -> Result<String> {
     let mut base: String = email
         .chars()
         .filter(|character| character.is_alphanumeric() || ".@+-_".contains(*character))
         .take(96)
         .collect();
-    if account::validate_name(&base).is_err() {
-        base = "account".into();
+    if !account::is_email(email) || account::validate_name(&base).is_err() {
+        base = "本机账号".into();
     }
     for sequence in 0..=state.accounts.len() {
         let suffix = if sequence == 0 {
@@ -641,7 +700,7 @@ fn default_rt_name(state: &crate::model::AccountStore, email: &str) -> Result<St
             return Ok(candidate);
         }
     }
-    bail!("无法为账号生成可用别名，请指定 --name。");
+    bail!("无法为账号生成可用别名，请指定账号别名。");
 }
 
 #[cfg(test)]

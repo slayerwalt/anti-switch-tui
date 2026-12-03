@@ -61,7 +61,8 @@ impl InputKind {
     }
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Save | Self::Rename { .. } => "账号别名",
+            Self::Save => "账号别名（可留空）",
+            Self::Rename { .. } => "账号别名",
             Self::ImportRt => "Refresh Token（支持单条或批量粘贴）",
             Self::Proxy => "代理地址（输入已遮罩）",
             Self::Probe { .. } => "真实请求可能消耗额度：模型 ID",
@@ -95,11 +96,11 @@ impl InputKind {
                 input: SecretText::new(value.into()),
                 offline,
             }),
-            Self::Save | Self::Rename { .. } if value.is_empty() => Err("请先填写账号别名。"),
+            Self::Rename { .. } if value.is_empty() => Err("请先填写账号别名。"),
             Self::Save => Ok(Command::Save {
                 name: value.into(),
                 target,
-                replace,
+                replace: replace && !value.is_empty(),
             }),
             Self::Rename { old } => Ok(Command::Rename {
                 old: old.clone(),
@@ -279,7 +280,7 @@ pub(super) const ACCOUNT_KEYS: &[(KeyCode, &str, &str, Intent)] = &[
     (KeyCode::Char('w'), "w", "周额度", Intent::WeeklyQuota),
     (KeyCode::Char('v'), "v", "测活", Intent::Probe),
     (KeyCode::Char('p'), "p", "预览", Intent::Preview),
-    (KeyCode::Char('a'), "a", "保存", Intent::Save),
+    (KeyCode::Char('a'), "a", "保存当前登录", Intent::Save),
     (KeyCode::Char('i'), "i", "RT导入", Intent::ImportRt),
     (KeyCode::Char('e'), "e", "别名", Intent::Rename),
     (KeyCode::Char('d'), "d", "删除", Intent::Remove),
@@ -658,6 +659,7 @@ impl App {
             return None;
         }
         match self.page {
+            Page::Accounts if key.code == KeyCode::Char('A') => self.account_intent(Intent::Save),
             Page::Accounts => ACCOUNT_KEYS
                 .iter()
                 .find(|entry| entry.0 == key.code)
@@ -867,7 +869,7 @@ impl App {
                             None => kind.command(&input.value, self.target, self.offline, replace),
                         };
                         match command {
-                            Ok(command) if replace => {
+                            Ok(command @ Command::Save { replace: true, .. }) => {
                                 self.dialog = Some(Dialog::Confirm {
                                     title: "覆盖已有账号".into(),
                                     body: "将覆盖本工具中名称相同的已保存账号凭据。".into(),
@@ -915,7 +917,7 @@ impl App {
             .map(|entry| format!("{}  {}", entry.1, entry.2))
             .collect::<Vec<_>>()
             .join("\n");
-        let body = format!("导航\nTab / ← →  切换菜单与内容焦点\n↑ ↓ / j k  选择项目\n[ ]  切换目标：CLI / 桌面客户端 / 两者\n/  按别名或邮箱过滤；Enter 保留过滤，Esc 清除\n!  查看最近一次操作的完整结果\nq / Ctrl+C  退出；正在写入时会先完成收尾\n\n账号操作\n{actions}\n\n额度与测活\nGemini 和 Claude & GPT 各有 5 小时和周额度，共四条进度条\nClaude 与 GPT 共享额度，缺少读数时显示未知\nEnter 可用模型列出缓存目录中已启用且未明确耗尽的模型，缺少额度读数的条目仍可列出\nu 刷新选中账号的额度，同时采样本机会话用量\nw 查看缓存的周剩余比例、整周及剩余 Token 与参考金额\nv 打开模型 ID 输入框；Enter 才发送一次最小真实请求，可能消耗额度\n默认模型只取缓存目录中未禁用的 flash 项，可自行修改\n没有候选时输入框为空，可先按 u 查询目录\n元数据查询成功不代表模型可用；缺失额度保持未知\nr 只刷新本地缓存，不主动查询网络\n\nRT 导入\ni 粘贴单条或多个 Refresh Token，空格/换行分隔\n输入遮罩显示；最多 1 MiB，超限整次拒绝\n验证及导入后的额度查询需要联网；不会自动做模型测活\n重复 RT 或邮箱会更新原账号并保留别名\n\n输入弹层\nEnter 提交，Esc 取消；保存时 F2 开关覆盖同名账号\n支持方向键、Home/End、Ctrl+U 和终端粘贴\n\n备份页\nEnter / s 恢复所选备份；r 刷新\n\n设置页\np 编辑请求代理，Ctrl+U 清空后按 Enter 恢复环境代理\no 切换离线模式\n离线模式拒绝额度查询、模型测活和 RT 验证导入，也在 Token 需要刷新时拒绝切换\n\n诊断页\nr 重新诊断环境；↑ ↓ / PageUp / PageDown 滚动检查结果\n\n登录与切换\n可直接按 i 粘贴 RT 导入，或在官方客户端登录后按 a 保存\n切换前请退出相关客户端；程序不会自动杀进程\nCLI 和桌面端可能共用原生凭据，目标不保证登录隔离\n邮箱旁的 [CLI] 和 [客户端] 标签标明各端实际使用的账号。凭据来源不一致时显示“冲突”");
+        let body = format!("导航\nTab / ← →  切换菜单与内容焦点\n↑ ↓ / j k  选择项目\n[ ]  切换目标：CLI / 桌面客户端 / 两者\n/  按别名或邮箱过滤；Enter 保留过滤，Esc 清除\n!  查看最近一次操作的完整结果\nq / Ctrl+C  退出；正在写入时会先完成收尾\n\n账号操作\n{actions}\n\n额度与测活\nGemini 和 Claude & GPT 各有 5 小时和周额度，共四条进度条\nClaude 与 GPT 共享额度，缺少读数时显示未知\nEnter 可用模型列出缓存目录中已启用且未明确耗尽的模型，缺少额度读数的条目仍可列出\nu 刷新选中账号的额度，同时采样本机会话用量\nw 查看缓存的周剩余比例、整周及剩余 Token 与参考金额\nv 打开模型 ID 输入框；Enter 才发送一次最小真实请求，可能消耗额度\n默认模型只取缓存目录中未禁用的 flash 项，可自行修改\n没有候选时输入框为空，可先按 u 查询目录\n元数据查询成功不代表模型可用；缺失额度保持未知\nr 只刷新本地缓存，不主动查询网络\n\nRT 导入\ni 粘贴单条或多个 Refresh Token，空格/换行分隔\n输入遮罩显示；最多 1 MiB，超限整次拒绝\n验证及导入后的额度查询需要联网；不会自动做模型测活\n重复 RT 或邮箱会更新原账号并保留别名\n\n输入弹层\nEnter 提交，Esc 取消；保存时 F2 开关覆盖同名账号\n支持方向键、Home/End、Ctrl+U 和终端粘贴\n\n备份页\nEnter / s 恢复所选备份；r 刷新\n\n设置页\np 编辑请求代理，Ctrl+U 清空后按 Enter 恢复环境代理\no 切换离线模式\n离线模式拒绝额度查询、模型测活和 RT 验证导入，也在 Token 需要刷新时拒绝切换\n\n诊断页\nr 重新诊断环境；↑ ↓ / PageUp / PageDown 滚动检查结果\n\n登录与切换\n已在官方客户端登录时，用 [ ] 选择目标，按 a 后直接回车保存。需要自定义别名时先输入再回车\n切换前请退出相关客户端；程序不会自动杀进程\nCLI 和桌面端可能共用原生凭据，目标不保证登录隔离\n邮箱旁的 [CLI] 和 [客户端] 标签标明各端实际使用的账号。凭据来源不一致时显示“冲突”");
         self.dialog = Some(Dialog::Info {
             title: "操作帮助".into(),
             body,

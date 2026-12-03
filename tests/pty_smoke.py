@@ -236,6 +236,13 @@ with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
         wait_for(lambda: "可用模型".encode() in visible_bytes(start), "从诊断页返回账号页")
         wait_for(lambda: "beta@example.test[CLI][客户端]".encode() in visible_bytes(start).replace(b" ", b""),
                  "切换后两个登录标签随回读结果移至目标账号")
+        live.write_text(json.dumps(native("local-desktop")))
+        start = len(captured)
+        os.write(master, b"]a")
+        wait_for(lambda: "可留空".encode() in visible_bytes(start), "桌面登录的可选别名")
+        os.write(master, b"\r")
+        wait_for(lambda: "local-desktop@example.test" in json.loads(store_path.read_text())["accounts"],
+                 "直接回车按桌面账号邮箱保存")
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 14, 42, 0, 0))
         child.send_signal(signal.SIGWINCH)
         time.sleep(0.15)
@@ -257,7 +264,7 @@ with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
         assert b"synthetic-refresh" not in visible_bytes(), "界面泄露了 refresh token"
         assert b"synthetic-access" not in visible_bytes(), "界面泄露了 access token"
         (ROOT / "last-session.ansi").write_bytes(captured)
-        print("通过：各账号四条分组额度、Enter 可用模型清单、w 周额度估算、手动测活与取消、RT 遮罩粘贴与取消、s 切换、代理设置与清除、诊断、帮助、窄窗口和终端恢复。")
+        print("通过：桌面登录免填别名保存、各账号四条分组额度、Enter 可用模型清单、w 周额度估算、手动测活与取消、RT 遮罩粘贴与取消、s 切换、代理设置与清除、诊断、帮助、窄窗口和终端恢复。")
     except BaseException:
         (ROOT / "last-failed-session.ansi").write_bytes(captured)
         raise

@@ -27,25 +27,23 @@ anti-switch update           # 有新版时下载并替换当前程序
 
 ## 使用
 
-### 首次导入或刷新账号前配置 OAuth
+### 用已有 RT 导入账号
 
-在启动 `anti-switch` 的终端中，设置与该刷新令牌原授权匹配的 OAuth 客户端参数。Bash 用户可以输入以下命令，在提示符处填写自己的值。
+打开 `anti-switch`，按 `i`，粘贴已有的刷新令牌（Refresh Token，简称 RT），再按 `Enter`。发行包已配置匹配的 OAuth 客户端时，新机器上也只需输入 RT。程序会在后台向 Google 换取访问令牌、验证邮箱，然后把账号保存到列表。
 
-```bash
-read -rp 'OAuth 客户端 ID：' ANTI_SWITCH_OAUTH_CLIENT_ID
-read -rsp 'OAuth 客户端密钥：' ANTI_SWITCH_OAUTH_CLIENT_SECRET && echo
-export ANTI_SWITCH_OAUTH_CLIENT_ID ANTI_SWITCH_OAUTH_CLIENT_SECRET
-```
+命令行可以用 `anti-switch import --stdin` 从管道或重定向传入 RT。运行 `anti-switch doctor` 可以先查看“RT 导入配置”列出的客户端类型。
 
-使用 GCP / Vertex AI 客户端授权的账号时，可将上面两个变量名分别换成 `ANTI_SWITCH_OAUTH_GCP_CLIENT_ID` 和 `ANTI_SWITCH_OAUTH_GCP_CLIENT_SECRET`。同一终端可以同时配置两组。换用新的 OAuth 客户端时，需要使用该客户端重新授权取得的刷新令牌。查看缓存和更新程序可以直接运行。
+### 保存本机已有的登录
 
-### 切换账号
+在账号列表按 `[` 或 `]` 选择 CLI、桌面客户端或两者，默认为 CLI。按 `a`，直接按 `Enter` 保存。新账号默认用邮箱命名，缺少邮箱时用“本机账号”，重名时自动加序号。也可以输入自选别名后再回车。
 
-运行 `anti-switch` 打开账号列表。
+命令行中用 `anti-switch --target desktop current` 查看桌面客户端当前的登录，用 `anti-switch --target desktop save` 保存。读取和保存本机登录均可离线进行。省略别名会沿用同一账号已有的别名。v0.1.5 及更早版本需要填写别名，例如 `anti-switch --target desktop save 工作`。
 
-1. 按 `[` 或 `]` 选择 CLI、桌面客户端或两者，默认为 CLI。
-2. 按 `i` 粘贴刷新令牌（Refresh Token），按 `Enter` 导入。也可以按 `a` 给客户端当前已登录的账号起个别名并保存。
-3. 退出正在运行的 Antigravity 客户端，在账号列表用上下键选中账号，按 `s` 切换。看到成功提示后再打开客户端。
+如果终端提示钥匙环不可用，而桌面客户端的登录保存在本机文件或 `state.vscdb`，可在上述 `current` 或 `save` 命令中加上 `--keyring off`，单独读取文件和数据库。
+
+### 切换到已导入或保存的账号
+
+退出正在运行的目标客户端，在 `anti-switch` 里按 `[` 或 `]` 选择 CLI、桌面客户端或两者，用上下键选中账号后按 `s`。看到切换成功后再打开客户端。
 
 邮箱旁的 `[CLI]` 和 `[客户端]` 标签表示对应端当前使用该账号。两端共用一个账号时会同时显示两个标签。按 `r` 可重新读取登录状态。
 
@@ -60,3 +58,17 @@ export ANTI_SWITCH_OAUTH_CLIENT_ID ANTI_SWITCH_OAUTH_CLIENT_SECRET
 剩余比例取自 Antigravity。首次刷新后，在本机正常使用该账号，再次刷新即可积累样本。同一周额度池至少有 3 次可归属到该账号的请求、剩余比例净降至少 1 个百分点时，工具用这段时间的 Token 用量除以降幅估算整周额度，再乘以当前剩余比例估算余额。
 
 模型金额按标准 API 参考费率折算。费率缺失时仍可估算 Token。账号归属不明或样本不足时，周额度页会给出等待原因。在另一台设备同时使用同一账号，会影响本机估算的准确性。
+
+### RT 导入或续期时提示需要 OAuth 参数
+
+如果提示“当前安装缺少 RT 导入与续期所需的 OAuth 客户端配置”，请向发行者确认适用于该 RT 的安装包。若 Google 拒绝 RT，请核对令牌是否仍有效，以及安装包是否支持其授权来源。
+
+自己管理原授权应用的用户也可以在运行时覆盖对应的客户端配置。在 Bash 中逐行执行以下命令，在提示出现后填入该应用的值。
+
+```bash
+read -rp 'OAuth 客户端 ID：' ANTI_SWITCH_OAUTH_CLIENT_ID
+read -rsp 'OAuth 客户端密钥：' ANTI_SWITCH_OAUTH_CLIENT_SECRET && echo
+export ANTI_SWITCH_OAUTH_CLIENT_ID ANTI_SWITCH_OAUTH_CLIENT_SECRET
+```
+
+在同一个终端启动 `anti-switch`。如果 RT 最初是用 GCP / Vertex AI 专用客户端授权的，可使用 `ANTI_SWITCH_OAUTH_GCP_CLIENT_ID` 和 `ANTI_SWITCH_OAUTH_GCP_CLIENT_SECRET`。换用自己新建的 OAuth 客户端时，需要通过它重新授权取得对应的 RT。

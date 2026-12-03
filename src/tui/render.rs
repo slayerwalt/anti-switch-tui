@@ -273,7 +273,7 @@ fn accounts(frame: &mut Frame<'_>, app: &App, area: Rect, palette: &Palette) {
     let visible = app.visible_accounts();
     if visible.is_empty() {
         let empty = if app.accounts.is_empty() {
-            "\n 还没有保存的账号\n\n 按 i 粘贴 RT 导入，或在官方客户端登录后按 a 保存。\n 导入后可查看 5 小时和周额度，按 Enter 查看可用模型。"
+            "\n 还没有保存的账号\n\n 按 i 粘贴刷新令牌（RT），回车验证并导入。\n 要保存本机已有登录，用 [ ] 选择对应目标，按 a 后回车。"
         } else {
             "\n 没有匹配的账号\n\n 按 / 修改过滤条件，或按 Esc 清除。"
         };
@@ -296,7 +296,7 @@ fn account_identity(
     palette: &Palette,
 ) -> Vec<Line<'static>> {
     let email = if account.email.is_empty() {
-        "未记录邮箱".into()
+        format!("{}（未记录邮箱）", safe(&account.name))
     } else {
         safe(&account.email)
     };
@@ -857,9 +857,10 @@ fn overlay(frame: &mut Frame<'_>, dialog: &Dialog, area: Rect, palette: &Palette
             } else if kind.may_replace() {
                 frame.render_widget(
                     Paragraph::new(format!(
-                        "F2 覆盖同名账号：[{}]",
+                        "直接回车自动命名，新账号优先使用邮箱。\nF2 覆盖手动指定的同名账号 [{}]",
                         if *replace { "开启" } else { "关闭" }
                     ))
+                    .wrap(Wrap { trim: false })
                     .style(Style::default().fg(palette.dim)),
                     parts[2],
                 );

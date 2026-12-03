@@ -181,16 +181,21 @@ fn parse_expiry(value: &Value) -> Result<i64> {
     Ok(seconds.floor() as i64)
 }
 
+pub(crate) fn is_email(email: &str) -> bool {
+    email.len() <= 320
+        && !email.chars().any(|c| c.is_control() || c.is_whitespace())
+        && email.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+        })
+}
+
 /// JWT decoding supplies display metadata only, never signature validation.
 pub(crate) fn email_from_id_token(token: &str) -> Option<String> {
     let segment = token.split('.').nth(1)?;
     let bytes = URL_SAFE_NO_PAD.decode(segment.trim_end_matches('=')).ok()?;
     let payload: Value = serde_json::from_slice(&bytes).ok()?;
     let email = payload.get("email")?.as_str()?;
-    if email.is_empty() || email.len() > 320 || email.chars().any(char::is_control) {
-        return None;
-    }
-    Some(email.to_owned())
+    is_email(email).then(|| email.to_owned())
 }
 
 pub fn parse_credential(value: &Value) -> Result<Credential> {

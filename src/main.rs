@@ -85,8 +85,12 @@ enum Command {
     },
     #[command(about = "保存官方客户端当前已登录的账号")]
     Save {
-        name: String,
-        #[arg(long)]
+        #[arg(
+            value_name = "别名",
+            help = "可选，省略时沿用已有别名，新账号默认使用邮箱"
+        )]
+        name: Option<String>,
+        #[arg(long, help = "覆盖手动指定的同名账号")]
         replace: bool,
     },
     #[command(about = "从标准输入读取 RT，在线验证身份并查询额度")]
@@ -147,7 +151,7 @@ enum Command {
         #[command(subcommand)]
         command: BackupCommand,
     },
-    #[command(about = "检查路径、存储模式和可选钥匙环工具")]
+    #[command(about = "检查 RT 导入配置、客户端路径、存储模式和钥匙环工具")]
     Doctor {
         #[arg(long)]
         json: bool,
@@ -247,7 +251,7 @@ fn run() -> Result<()> {
                 return print_json(&rows);
             }
             if rows.is_empty() {
-                println!("尚未保存账号。可在 TUI 按 i 粘贴 RT，或运行 anti-switch import --stdin < tokens.txt。");
+                println!("尚未保存账号。在 TUI 按 i 粘贴 RT 导入，或通过标准输入运行 anti-switch import --stdin。");
             }
             for row in rows {
                 println!(
@@ -282,7 +286,10 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some(Command::Save { name, replace }) => {
-            println!("{}", service.save_current(&name, args.target, replace)?);
+            println!(
+                "{}",
+                service.save_current(name.as_deref().unwrap_or_default(), args.target, replace)?
+            );
             Ok(())
         }
         Some(Command::Import {

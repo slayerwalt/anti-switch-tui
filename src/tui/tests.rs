@@ -531,6 +531,32 @@ fn deleting_requires_confirmation_and_escape_cancels() {
 }
 
 #[test]
+fn saving_accepts_an_empty_alias_for_the_selected_desktop_and_rename_still_requires_one() {
+    let mut app = app();
+    app.on_key(key(KeyCode::Char(']')));
+    app.on_key(key(KeyCode::Char('A')));
+    let dialog = text(&app, 100, 25);
+    assert!(dialog.contains("账号别名（可留空）"));
+    app.on_key(key(KeyCode::F(2)));
+    let Some(Command::Save {
+        name,
+        target,
+        replace,
+    }) = app.on_key(key(KeyCode::Enter))
+    else {
+        panic!("空别名应直接提交保存");
+    };
+    assert!(name.is_empty());
+    assert_eq!(target, Target::Desktop);
+    assert!(!replace);
+
+    app.on_key(key(KeyCode::Char('e')));
+    app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert!(app.on_key(key(KeyCode::Enter)).is_none());
+    assert!(text(&app, 100, 25).contains("请先填写账号别名"));
+}
+
+#[test]
 fn saving_replacement_requires_explicit_toggle_and_confirmation() {
     let mut app = app();
     app.on_key(key(KeyCode::Char('a')));

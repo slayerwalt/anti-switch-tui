@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::{
     account::{email_from_id_token, parse_refresh_tokens, validate_credential},
-    model::Credential,
+    model::{CheckItem, Credential},
     network::RequestProxy,
 };
 
@@ -33,41 +33,110 @@ fn env_text(name: &str) -> Result<Option<String>> {
     }
 }
 
-const OAUTH_CLIENTS: [(&str, &str, &str); 2] = [
-    (
-        "custom",
-        "ANTI_SWITCH_OAUTH_CLIENT_ID",
-        "ANTI_SWITCH_OAUTH_CLIENT_SECRET",
-    ),
-    (
-        "antigravity_gcp",
-        "ANTI_SWITCH_OAUTH_GCP_CLIENT_ID",
-        "ANTI_SWITCH_OAUTH_GCP_CLIENT_SECRET",
-    ),
+#[derive(Clone, Copy)]
+struct ClientProfile {
+    key: &'static str,
+    id_var: &'static str,
+    secret_var: &'static str,
+    bundled: Option<(&'static str, &'static str)>,
+}
+
+const fn bundled_pair(
+    id: Option<&'static str>,
+    secret: Option<&'static str>,
+) -> Option<(&'static str, &'static str)> {
+    let id = match id {
+        Some(s) => s.trim_ascii(),
+        None => "",
+    };
+    let secret = match secret {
+        Some(s) => s.trim_ascii(),
+        None => "",
+    };
+    match (id.is_empty(), secret.is_empty()) {
+        (true, true) => None,
+        (false, false) => Some((id, secret)),
+        _ => panic!("构建参数不完整，每组预置 OAuth 客户端的 ID 和密钥必须成对提供。"),
+    }
+}
+
+// The distribution opts in explicitly. Building on a machine with runtime
+// overrides must never implicitly publish those overrides in the binary.
+const OAUTH_CLIENTS: [ClientProfile; 2] = [
+    ClientProfile {
+        key: "custom",
+        id_var: "ANTI_SWITCH_OAUTH_CLIENT_ID",
+        secret_var: "ANTI_SWITCH_OAUTH_CLIENT_SECRET",
+        bundled: bundled_pair(
+            option_env!("ANTI_SWITCH_BUNDLED_OAUTH_CLIENT_ID"),
+            option_env!("ANTI_SWITCH_BUNDLED_OAUTH_CLIENT_SECRET"),
+        ),
+    },
+    ClientProfile {
+        key: "antigravity_gcp",
+        id_var: "ANTI_SWITCH_OAUTH_GCP_CLIENT_ID",
+        secret_var: "ANTI_SWITCH_OAUTH_GCP_CLIENT_SECRET",
+        bundled: bundled_pair(
+            option_env!("ANTI_SWITCH_BUNDLED_OAUTH_GCP_CLIENT_ID"),
+            option_env!("ANTI_SWITCH_BUNDLED_OAUTH_GCP_CLIENT_SECRET"),
+        ),
+    },
 ];
 
-fn local_clients(read: impl Fn(&str) -> Result<Option<String>>) -> Result<Vec<ClientConfig>> {
+fn configured_clients(
+    profiles: &[ClientProfile],
+    read: impl Fn(&str) -> Result<Option<String>>,
+) -> Result<Vec<ClientConfig>> {
     let mut clients = Vec::new();
-    for (key, id_var, secret_var) in OAUTH_CLIENTS {
-        match (read(id_var)?, read(secret_var)?) {
-            (None, None) => {}
-            (Some(id), Some(secret)) => {
-                if id.chars().any(char::is_control) || secret.chars().any(char::is_control) {
-                    bail!("OAuth 客户端配置包含控制字符。");
-                }
-                clients.push(ClientConfig {
-                    id,
-                    secret,
-                    key: key.into(),
-                });
+    for profile in profiles {
+        let id = read(profile.id_var)?;
+        let secret = read(profile.secret_var)?;
+        let pair = match (id.as_deref(), secret.as_deref()) {
+            (None, None) => profile.bundled,
+            (Some(id), Some(secret)) => Some((id, secret)),
+            _ => {
+                bail!("请同时设置 {} 和 {}。", profile.id_var, profile.secret_var);
             }
-            _ => bail!("请同时设置 {id_var} 和 {secret_var}。"),
+        };
+        if let Some((id, secret)) = pair {
+            if id.chars().any(char::is_control) || secret.chars().any(char::is_control) {
+                bail!("OAuth 客户端配置包含控制字符。");
+            }
+            clients.push(ClientConfig {
+                id: id.into(),
+                secret: secret.into(),
+                key: profile.key.into(),
+            });
         }
     }
     if clients.is_empty() {
-        bail!("请先在本机配置与刷新令牌匹配的 ANTI_SWITCH_OAUTH_CLIENT_ID 和 ANTI_SWITCH_OAUTH_CLIENT_SECRET。GCP 账号可使用 README 中的 GCP 专用变量。");
+        bail!("当前安装缺少 RT 导入与续期所需的 OAuth 客户端配置。请使用发行方为此 RT 的授权来源配置的安装包。");
     }
     Ok(clients)
+}
+
+pub(crate) fn client_check() -> CheckItem {
+    let (ok, detail) = match configured_clients(&OAUTH_CLIENTS, env_text) {
+        Ok(clients) => {
+            let names: Vec<_> = clients
+                .iter()
+                .map(|c| {
+                    if c.key == "antigravity_gcp" {
+                        "GCP"
+                    } else {
+                        "通用"
+                    }
+                })
+                .collect();
+            (true, format!("已配置{}客户端。", names.join("、")))
+        }
+        Err(error) => (false, error.to_string()),
+    };
+    CheckItem {
+        name: "RT 导入配置".into(),
+        ok,
+        detail,
+    }
 }
 
 fn choose_client<'a>(
@@ -85,11 +154,7 @@ fn choose_client<'a>(
     clients
         .iter()
         .find(|client| client.key == "custom")
-        .ok_or_else(|| {
-            anyhow!(
-                "此账号需要匹配的 ANTI_SWITCH_OAUTH_CLIENT_ID 和 ANTI_SWITCH_OAUTH_CLIENT_SECRET。"
-            )
-        })
+        .ok_or_else(|| anyhow!("此账号需要匹配的通用 OAuth 客户端，当前安装仅配置了 GCP 客户端。"))
 }
 
 fn needs_refresh_at(credential: &Credential, now: i64) -> bool {
@@ -186,7 +251,9 @@ fn decode_reply(reply: HttpReply, operation: &str) -> Result<Value> {
     if !(200..300).contains(&reply.status) {
         let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
         let hint = match body.get("error").and_then(Value::as_str) {
-            Some("invalid_grant") => "账号授权已失效，请在官方客户端重新登录并保存账号。",
+            Some("invalid_grant") => {
+                "Google 未接受这枚刷新令牌。请确认 RT 仍有效，且最初授权的客户端与当前配置匹配。"
+            }
             Some("invalid_client" | "unauthorized_client") => {
                 "OAuth 客户端不匹配，请检查客户端配置。"
             }
@@ -296,7 +363,7 @@ pub(crate) fn refresh_if_needed_with_proxy(
         bail!("账号 Token 已过期或即将过期；离线模式无法刷新，请联网重试。");
     }
     let proxy = proxy()?;
-    let clients = local_clients(env_text)?;
+    let clients = configured_clients(&OAUTH_CLIENTS, env_text)?;
     let client = choose_client(credential, &clients)?;
     let transport = GoogleTransport::new(&proxy)?;
     refresh_at(credential, offline, now, client, &transport)
@@ -333,7 +400,7 @@ fn can_try_next_import_client(reply: &HttpReply) -> bool {
     }
     let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
     // Google may report invalid_grant when the token belongs to the other
-    // installed-app OAuth client. Retry only another locally configured client.
+    // installed-app OAuth client. Retry only another configured client.
     matches!(
         body.get("error").and_then(Value::as_str),
         Some("invalid_client" | "unauthorized_client" | "invalid_grant")
@@ -345,13 +412,7 @@ fn authoritative_email(user: &Value) -> Result<String> {
         bail!("Google 用户信息返回了错误，已停止导入。");
     }
     let email = response_text(user, "email")?
-        .filter(|email| {
-            email.len() <= 320
-                && !email.chars().any(char::is_whitespace)
-                && email.split_once('@').is_some_and(|(local, domain)| {
-                    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
-                })
-        })
+        .filter(|email| crate::account::is_email(email))
         .ok_or_else(|| anyhow!("Google 用户信息中缺少有效邮箱，已停止导入。"))?;
     match user
         .get("verified_email")
@@ -416,7 +477,7 @@ pub(crate) fn validate_refresh_token_with_proxy(
     proxy: &RequestProxy,
 ) -> Result<Credential> {
     let normalized = normalized_refresh_token(rt)?;
-    let clients = local_clients(env_text)?;
+    let clients = configured_clients(&OAUTH_CLIENTS, env_text)?;
     let transport = GoogleTransport::new(proxy)?;
     validate_refresh_token_at(&normalized, Utc::now().timestamp(), &clients, &transport)
 }
@@ -569,8 +630,15 @@ mod tests {
         assert!(refresh_at(&sample(1), false, 1_000, &config(), &fake).is_err());
     }
 
+    fn unbundled_profiles() -> [ClientProfile; 2] {
+        OAUTH_CLIENTS.map(|profile| ClientProfile {
+            bundled: None,
+            ..profile
+        })
+    }
+
     fn fixture_clients(generic: bool, gcp: bool) -> Vec<ClientConfig> {
-        local_clients(|name| {
+        configured_clients(&unbundled_profiles(), |name| {
             let enabled = if name.contains("_GCP_") { gcp } else { generic };
             Ok(enabled.then(|| format!("fixture-{name}")))
         })
@@ -579,19 +647,49 @@ mod tests {
 
     #[test]
     fn requires_a_complete_local_pair_without_disclosing_values() {
-        assert!(local_clients(|_| Ok(None)).is_err());
-        for (_, id, secret) in OAUTH_CLIENTS {
-            for var in [id, secret] {
-                let error =
-                    local_clients(|name| Ok((name == var).then(|| "private-marker".into())))
-                        .err()
-                        .unwrap()
-                        .to_string();
-                assert!(error.contains(id) && error.contains(secret));
+        let profiles = unbundled_profiles();
+        let missing = configured_clients(&profiles, |_| Ok(None))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(missing.contains("当前安装缺少 RT 导入"));
+        for profile in profiles {
+            for var in [profile.id_var, profile.secret_var] {
+                let error = configured_clients(&profiles, |name| {
+                    Ok((name == var).then(|| "private-marker".into()))
+                })
+                .err()
+                .unwrap()
+                .to_string();
+                assert!(error.contains(profile.id_var) && error.contains(profile.secret_var));
                 assert!(!error.contains("private-marker"));
             }
         }
-        assert!(local_clients(|_| Ok(Some("invalid\rvalue".into()))).is_err());
+        assert!(configured_clients(&profiles, |_| Ok(Some("invalid\rvalue".into()))).is_err());
+    }
+
+    #[test]
+    fn runtime_overrides_are_complete_and_scoped_to_their_profile() {
+        let mut profiles = unbundled_profiles();
+        profiles[0].bundled = Some(("fixture-standard", "fixture-standard-secret"));
+        profiles[1].bundled = Some(("fixture-gcp", "fixture-gcp-secret"));
+        let clients = configured_clients(&profiles, |var| {
+            Ok(match var {
+                "ANTI_SWITCH_OAUTH_CLIENT_ID" => Some("fixture-override".into()),
+                "ANTI_SWITCH_OAUTH_CLIENT_SECRET" => Some("fixture-override-secret".into()),
+                _ => None,
+            })
+        })
+        .unwrap();
+        assert_eq!(clients[0].id, "fixture-override");
+        assert_eq!(clients[0].secret, "fixture-override-secret");
+        assert_eq!(clients[1].id, "fixture-gcp");
+        assert_eq!(clients[1].secret, "fixture-gcp-secret");
+        let partial = configured_clients(&profiles, |var| {
+            Ok((var == profiles[0].id_var).then(|| "private-marker".into()))
+        });
+        let error = partial.err().unwrap().to_string();
+        assert!(error.contains("请同时设置") && !error.contains("private-marker"));
     }
 
     #[test]
@@ -767,8 +865,47 @@ mod tests {
     }
 
     #[test]
+    fn fresh_store_imports_and_saves_an_rt_using_only_a_bundled_client() {
+        use crate::{
+            model::{AppConfig, DesktopMode, KeyringMode},
+            service::Service,
+        };
+
+        let temp = crate::test_support::temp_dir();
+        let service = Service::new(AppConfig {
+            data_dir: temp.path().join("store"),
+            gemini_dir: temp.path().join("gemini"),
+            config_dir: temp.path().join("config"),
+            db_path: None,
+            keyring: KeyringMode::Off,
+            desktop_mode: DesktopMode::Auto,
+        });
+        let mut profiles = unbundled_profiles();
+        profiles[0].bundled = Some(("fixture-client-id", "fixture-client-secret"));
+        let clients = configured_clients(&profiles, |_| Ok(None)).unwrap();
+        let transport = RtImportTransport::new(
+            json!({"access_token":"fixture-access","expires_in":3600}),
+            json!({"email":"rt@example.test","verified_email":true}),
+        );
+        let report = service
+            .import_rt_using("1//fixture-rt", None, false, false, |rt| {
+                validate_refresh_token_at(rt, Utc::now().timestamp(), &clients, &transport)
+            })
+            .unwrap();
+
+        assert_eq!(report.added, ["rt@example.test"]);
+        assert_eq!(service.list().unwrap()[0].email, "rt@example.test");
+        assert_eq!(transport.clients.into_inner(), ["custom"]);
+        assert!(!service.config().gemini_dir.exists());
+        assert!(!service.config().config_dir.exists());
+    }
+
+    #[test]
     fn rt_import_tries_gcp_only_for_known_client_mismatch() {
-        let clients = fixture_clients(true, true);
+        let mut profiles = unbundled_profiles();
+        profiles[0].bundled = Some(("fixture-standard", "fixture-standard-secret"));
+        profiles[1].bundled = Some(("fixture-gcp", "fixture-gcp-secret"));
+        let clients = configured_clients(&profiles, |_| Ok(None)).unwrap();
         let fake = RtImportTransport::new(
             json!({"access_token":"fixture-gcp-access","expires_in":3600}),
             json!({"email":"user@example.test"}),
@@ -784,6 +921,10 @@ mod tests {
         assert_eq!(
             credential.oauth_client_key.as_deref(),
             Some("antigravity_gcp")
+        );
+        assert_eq!(
+            choose_client(&credential, &clients).unwrap().id,
+            "fixture-gcp"
         );
         assert!(credential.is_gcp_tos);
         assert_eq!(fake.user_access_tokens.borrow().len(), 1);

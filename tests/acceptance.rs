@@ -129,13 +129,30 @@ fn read(path: &Path) -> Value {
 }
 
 #[test]
-fn missing_local_oauth_configuration_is_reported_before_import() {
+fn fresh_install_reports_its_rt_profiles_without_requiring_a_login() {
     let f = Fixture::new();
-    let output = f.import_rt("1//synthetic-oauth-fixture", &[]);
-    assert!(!output.status.success());
-    let message = String::from_utf8_lossy(&output.stdout);
-    assert!(message.contains("ANTI_SWITCH_OAUTH_CLIENT_ID"));
-    assert!(!message.contains("synthetic-oauth-fixture"));
+    let checks = output_json(&f.ok(&["doctor", "--json"]));
+    let rt = checks
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "RT 导入配置")
+        .unwrap();
+    let standard =
+        option_env!("ANTI_SWITCH_BUNDLED_OAUTH_CLIENT_ID").is_some_and(|id| !id.trim().is_empty());
+    let gcp = option_env!("ANTI_SWITCH_BUNDLED_OAUTH_GCP_CLIENT_ID")
+        .is_some_and(|id| !id.trim().is_empty());
+    assert_eq!(rt["ok"], standard || gcp);
+    let detail = rt["detail"].as_str().unwrap();
+    assert_eq!(detail.contains("通用"), standard);
+    assert_eq!(detail.contains("GCP"), gcp);
+    if !standard && !gcp {
+        let output = f.import_rt("1//synthetic-oauth-fixture", &[]);
+        assert!(!output.status.success());
+        let message = String::from_utf8_lossy(&output.stdout);
+        assert!(message.contains("当前安装缺少 RT 导入"));
+        assert!(!message.contains("synthetic-oauth-fixture"));
+    }
     assert!(!f.path("store/accounts.json").exists());
 }
 
@@ -156,6 +173,96 @@ fn update_help_and_failed_version_check_do_not_create_an_account_store() {
 }
 fn output_json(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn desktop_save_without_alias_reads_sqlite_and_reuses_a_renamed_account() {
+    use anti_switch_cli::protocol::{updated_rows, Rows, OAUTH_KEY};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+    let f = Fixture::new();
+    let db = Connection::open(f.db()).unwrap();
+    let mut login =
+        anti_switch_cli::account::parse_credential(&native("desktop", 4_000_000_000)).unwrap();
+    // A desktop profile may have the ID token and no separate user-status row.
+    let claims = URL_SAFE_NO_PAD.encode(br#"{"email":"desktop@example.test"}"#);
+    login.id_token = Some(format!("header.{claims}.fixture"));
+    let set_login = |login: &Credential| {
+        let rows = updated_rows(&Rows::new(), login).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?1, ?2)",
+            [OAUTH_KEY, rows[OAUTH_KEY].as_deref().unwrap()],
+        )
+        .unwrap();
+    };
+    set_login(&login);
+    let save = ["--target", "desktop", "save"];
+    assert!(String::from_utf8(f.ok(&save).stdout)
+        .unwrap()
+        .contains("desktop@example.test"));
+    f.ok(&["rename", "desktop@example.test", "工作"]);
+    login.refresh_token = "rotated-desktop-fixture".into();
+    set_login(&login);
+    let out = String::from_utf8(f.ok(&save).stdout).unwrap();
+    assert!(out.contains("工作") && !out.contains(&login.refresh_token));
+    assert_eq!(
+        output_json(&f.ok(&["list", "--json"]))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let current = output_json(&f.ok(&["--target", "desktop", "current", "--json"]));
+    assert_eq!(current[0]["name"], "工作");
+}
+
+#[test]
+fn save_without_an_email_uses_a_unique_name_and_preserves_other_accounts() {
+    let f = Fixture::new();
+    f.baseline();
+    f.ok(&["save", "本机账号"]);
+    let token_file = f.path("gemini/jetski-standalone-oauth-token");
+    fs::write(&token_file, br#"{"refresh_token":"private-local-fixture"}"#).unwrap();
+    for _ in 0..2 {
+        let out = String::from_utf8(f.ok(&["save"]).stdout).unwrap();
+        assert!(out.contains("本机账号-1") && !out.contains("private-local-fixture"));
+    }
+    let before = fs::read(f.path("store/accounts.json")).unwrap();
+    assert!(!f.run(&["save", "本机账号"]).status.success());
+    assert!(!f.run(&["save", "--replace"]).status.success());
+    assert_eq!(before, fs::read(f.path("store/accounts.json")).unwrap());
+    let rows = output_json(&f.ok(&["list", "--json"]));
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["email"], "old@example.test");
+    assert_eq!(rows[1]["email"], "");
+}
+
+#[test]
+fn automatic_saving_requires_an_explicit_choice_for_conflicting_identities() {
+    let f = Fixture::new();
+    f.baseline();
+    f.ok(&["save", "工作"]);
+    f.ok(&["save", "个人"]);
+    let account_path = f.path("store/accounts.json");
+    let before = fs::read(&account_path).unwrap();
+    let token_path = f.path("gemini/jetski-standalone-oauth-token");
+    let mut local = native("old", 4_000_000_000);
+    local["id_token_email"] = json!("different@example.test");
+    fs::write(&token_path, serde_json::to_vec(&local).unwrap()).unwrap();
+    let result = f.run(&["save"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8(result.stderr).unwrap().contains("邮箱"));
+    assert_eq!(fs::read(&account_path).unwrap(), before);
+
+    local["id_token_email"] = json!("OLD@example.test");
+    local["token"]["refresh_token"] = json!("rotated-fixture");
+    fs::write(&token_path, serde_json::to_vec(&local).unwrap()).unwrap();
+    let result = f.run(&["save"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8(result.stderr)
+        .unwrap()
+        .contains("多个别名"));
+    assert_eq!(fs::read(&account_path).unwrap(), before);
 }
 
 fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {

@@ -467,7 +467,14 @@ impl SecretTool {
     }
 }
 
-fn parse_keyring_search(output: &[u8]) -> Result<Vec<KeyringRecord>> {
+struct KeyringItem {
+    collection: Option<String>,
+    label: String,
+    secret: String,
+    credential: Credential,
+}
+
+fn parse_keyring_search(output: &[u8]) -> Result<Vec<KeyringItem>> {
     let text = std::str::from_utf8(output).map_err(|_| anyhow!("钥匙环响应不是有效文本。"))?;
     if text.trim().is_empty() {
         return Ok(Vec::new());
@@ -489,34 +496,46 @@ fn parse_keyring_search(output: &[u8]) -> Result<Vec<KeyringRecord>> {
     let mut seen = BTreeSet::new();
     let mut records = Vec::new();
     for (path, body) in sections {
-        let (collection, _) = path
-            .rsplit_once('/')
-            .ok_or_else(|| anyhow!("钥匙环条目路径无效。"))?;
-        validate_collection(collection)?;
-        if !seen.insert(collection.to_string()) {
-            bail!("钥匙环同一集合中存在重复的 Antigravity 凭据，已停止操作。");
-        }
-        let start = body
-            .find("secret = ")
-            .ok_or_else(|| anyhow!("无法读取钥匙环密钥，集合可能仍被锁定。"))?
-            + "secret = ".len();
+        // libsecret may print just [/item_id], or [no path] for a non-D-Bus item.
+        let collection = match path.rsplit_once('/') {
+            Some(("", id))
+                if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+            {
+                None
+            }
+            None if path == "no path" => None,
+            Some((collection, _)) => {
+                validate_collection(collection)?;
+                if !seen.insert(collection.to_owned()) {
+                    bail!("钥匙环同一集合中存在重复的 Antigravity 凭据，已停止操作。");
+                }
+                Some(collection.to_owned())
+            }
+            None => bail!("钥匙环条目路径无效。"),
+        };
+        let secret = body
+            .strip_prefix("secret = ")
+            .or_else(|| body.split_once("\nsecret = ").map(|(_, rest)| rest))
+            .ok_or_else(|| anyhow!("无法读取钥匙环密钥，集合可能仍被锁定。"))?;
         let mut stream =
-            serde_json::Deserializer::from_str(&body[start..]).into_iter::<serde_json::Value>();
+            serde_json::Deserializer::from_str(secret).into_iter::<serde_json::Value>();
         let value = stream
             .next()
             .ok_or_else(|| anyhow!("钥匙环凭据为空。"))?
             .map_err(|_| anyhow!("钥匙环凭据 JSON 格式无效。"))?;
-        parse_credential(&value).context("钥匙环中不是受支持的 Antigravity 凭据。")?;
-        let secret = body[start..start + stream.byte_offset()].to_string();
+        let credential =
+            parse_credential(&value).context("钥匙环中不是受支持的 Antigravity 凭据。")?;
+        let secret = secret[..stream.byte_offset()].to_string();
         let label = body
             .lines()
             .find_map(|line| line.strip_prefix("label = "))
             .unwrap_or("Antigravity")
             .to_string();
-        records.push(KeyringRecord {
-            collection: collection.to_string(),
+        records.push(KeyringItem {
+            collection,
             label,
             secret,
+            credential,
         });
     }
     if records.is_empty() {
@@ -539,8 +558,8 @@ pub(crate) fn validate_collection(collection: &str) -> Result<()> {
     Ok(())
 }
 
-impl KeyringBackend for SecretTool {
-    fn snapshot(&self) -> Result<Vec<KeyringRecord>> {
+impl SecretTool {
+    fn search(&self) -> Result<Vec<KeyringItem>> {
         let output = self.run(
             &[
                 "search",
@@ -563,6 +582,23 @@ impl KeyringBackend for SecretTool {
             bail!("钥匙环读取失败，请检查 Secret Service 是否可用且已解锁。");
         }
         parse_keyring_search(&output.stdout)
+    }
+}
+
+impl KeyringBackend for SecretTool {
+    fn snapshot(&self) -> Result<Vec<KeyringRecord>> {
+        self.search()?
+            .into_iter()
+            .map(|item| {
+                Ok(KeyringRecord {
+                    collection: item.collection.context(
+                        "secret-tool 未提供钥匙环集合的完整路径，无法创建可恢复的钥匙环备份。",
+                    )?,
+                    label: item.label,
+                    secret: item.secret,
+                })
+            })
+            .collect()
     }
 
     fn write(&self, records: &[KeyringRecord]) -> Result<()> {
@@ -638,7 +674,15 @@ pub fn inspect(config: &AppConfig, target: Target) -> Result<Vec<CredentialSourc
         }
     }
     if let Some(keyring) = keyring_backend(config.keyring)? {
-        sources.extend(keyring_credentials(&keyring.snapshot()?)?);
+        sources.extend(keyring.search()?.into_iter().map(|item| {
+            CredentialSource {
+                source: item
+                    .collection
+                    .map_or_else(|| "系统钥匙环".to_owned(), |path| format!("钥匙环 {path}")),
+                target: Target::Both,
+                credential: item.credential,
+            }
+        }));
     }
     Ok(sources)
 }
@@ -843,7 +887,7 @@ mod tests {
         );
         let records = parse_keyring_search(input.as_bytes()).unwrap();
         assert_eq!(records.len(), 2);
-        assert_eq!(records[0].collection, LOGIN_COLLECTION);
+        assert_eq!(records[0].collection.as_deref(), Some(LOGIN_COLLECTION));
         assert_eq!(records[0].label, "Original");
         assert_ne!(records[0].secret, records[1].secret);
     }
@@ -855,6 +899,36 @@ mod tests {
         assert!(parse_keyring_search(locked.as_bytes()).is_err());
         let duplicate = "[/org/freedesktop/secrets/collection/login/1]\nsecret = {\"refresh_token\":\"a\"}\n[/org/freedesktop/secrets/collection/login/2]\nsecret = {\"refresh_token\":\"b\"}\n";
         assert!(parse_keyring_search(duplicate.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn short_keyring_ids_allow_reading_without_guessing_a_collection_for_backups() {
+        let temp = temp_dir();
+        let script = temp.path().join("secret-tool");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+[ "$*" = 'search --all --unlock service gemini username antigravity' ] || exit 1
+echo '[/7]'
+echo 'label = secret = sample'
+echo 'secret = {"refresh_token":"mock-one","email":"first@example.test"}'
+echo '[no path]'
+echo 'secret = {"refresh_token":"mock-two","email":"second@example.test"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let tool = SecretTool {
+            executable: script,
+            timeout: Duration::from_secs(2),
+        };
+        let items = tool.search().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item.collection.is_none()));
+        assert_eq!(items[0].credential.email, "first@example.test");
+        assert_eq!(items[1].credential.email, "second@example.test");
+        let error = tool.snapshot().err().unwrap().to_string();
+        assert!(error.contains("集合的完整路径") && !error.contains("mock-"));
     }
 
     #[test]

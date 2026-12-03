@@ -221,13 +221,25 @@ pub fn credential_from_rows(rows: &Rows) -> Result<Option<Credential>> {
     let expiry = i64::try_from(number(&timestamp, 1)?)
         .map_err(|_| anyhow!("客户端登录记录的时间超出范围。"))?;
     let id_token = string(&payload, 5)?;
+    // Desktop profiles may keep a display name in one of the two user-status fields.
+    let mut email = String::new();
+    for field in [3, 7] {
+        let text = string(&user, field)?;
+        if crate::account::is_email(&text) {
+            email = text;
+            break;
+        }
+    }
+    if email.is_empty() {
+        email = crate::account::email_from_id_token(&id_token).unwrap_or_default();
+    }
     // The upstream stringValue oneof is protobuf field 3, not field 1.
     let project_id = string(&project, 3)?;
     let credential = Credential {
         access_token: string(&payload, 1)?,
         refresh_token,
         expires_at: expiry,
-        email: string(&user, 3)?,
+        email,
         id_token: (!id_token.is_empty()).then_some(id_token),
         auth_method: "consumer".into(),
         oauth_client_key: None,
@@ -319,6 +331,20 @@ mod tests {
         assert_eq!(value.access_token, "access-one");
         assert_eq!(value.refresh_token, "refresh-one");
         assert_eq!(value.expires_at, 2_000_000_000);
+    }
+
+    #[test]
+    fn desktop_email_uses_the_address_instead_of_a_display_name() {
+        let mut rows = updated_rows(&Rows::new(), &credential("one")).unwrap();
+        let user = [blob(3, b"Display Name"), blob(7, b"one@example.test")].concat();
+        rows.insert(
+            USER_KEY.into(),
+            Some(replace_topic(None, "userStatusSentinelKey", Some(&user)).unwrap()),
+        );
+        assert_eq!(
+            credential_from_rows(&rows).unwrap().unwrap().email,
+            "one@example.test"
+        );
     }
 
     #[test]

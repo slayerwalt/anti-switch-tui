@@ -73,12 +73,17 @@ jobs:
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --all-targets --locked
           bash tests/install.sh
-      - name: 构建和验证发行包
+      - name: 构建发行程序
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          ANTI_SWITCH_BUNDLED_OAUTH_CLIENT_ID: ${{ secrets.ANTI_SWITCH_BUNDLED_OAUTH_CLIENT_ID }}
+          ANTI_SWITCH_BUNDLED_OAUTH_CLIENT_SECRET: ${{ secrets.ANTI_SWITCH_BUNDLED_OAUTH_CLIENT_SECRET }}
+          ANTI_SWITCH_BUNDLED_OAUTH_GCP_CLIENT_ID: ${{ secrets.ANTI_SWITCH_BUNDLED_OAUTH_GCP_CLIENT_ID }}
+          ANTI_SWITCH_BUNDLED_OAUTH_GCP_CLIENT_SECRET: ${{ secrets.ANTI_SWITCH_BUNDLED_OAUTH_GCP_CLIENT_SECRET }}
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl
+      - name: 验证并打包发行程序
         run: |
-          cargo build --locked --release --target x86_64-unknown-linux-musl
           binary="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/anti-switch"
           python3 tests/pty_smoke.py "$binary"
           python3 scripts/package_release.py "$RELEASE_TAG" "$binary"
