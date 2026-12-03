@@ -2,6 +2,8 @@
 
 在 Linux 终端中保存和切换 Antigravity CLI（`agy`）与桌面客户端的账号，查看剩余额度。
 
+> **使用前请了解账号风险。** 这是非官方工具，与 Google 无关。导入 RT、续期登录、查询额度和模型测活会在官方程序之外使用 Antigravity 的登录凭据，[Antigravity 服务条款](https://antigravity.google/terms)禁止这种用法，账号的 Antigravity 使用权限可能因此被停用。请自行判断是否使用，尽量避免用于重要账号。
+
 ## 安装
 
 Linux x86_64 和 x86_64 WSL 可以直接安装最新稳定版。安装器使用 Bash、tar、gzip、flock 和 GNU coreutils，在线安装还需要 curl。
@@ -33,7 +35,7 @@ anti-switch update           # 有新版时下载并替换当前程序
 
 命令行可以用 `anti-switch import --stdin` 从管道或重定向传入 RT。运行 `anti-switch doctor` 可以先查看“RT 导入配置”列出的客户端类型。
 
-**v0.1.7 公开安装包缺少预置的 OAuth 客户端。** 使用这个版本时，单凭 RT 无法导入账号。已有账号在需要续期时也会停在 OAuth 步骤，额度显示“未知”。这条配置错误本身无法判断 RT 是否有效。
+**v0.1.7 公开安装包缺少预置的 OAuth 客户端，请运行 `anti-switch update` 升级到 v0.1.8 或更高版本。** 使用 v0.1.7 时，单凭 RT 无法导入账号。已有账号在需要续期时也会停在 OAuth 步骤，额度显示“未知”。这条配置错误本身无法判断 RT 是否有效。
 
 ### 保存本机已有的登录
 

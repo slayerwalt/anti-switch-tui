@@ -38,7 +38,7 @@ git push origin v0.1.5
 
 ```bash
 CARGO_TARGET_DIR=temp/target CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc cargo build --locked --release --target x86_64-unknown-linux-musl
-python3 scripts/package_release.py v0.1.7 temp/target/x86_64-unknown-linux-musl/release/anti-switch
+python3 scripts/package_release.py v0.1.8 temp/target/x86_64-unknown-linux-musl/release/anti-switch
 ```
 
 GitHub 发布工作流在编译步骤从同名 Actions secrets 读取这四项，便于在日志中遮罩参数。每个新版本都需要相应的构建配置。新终端里清除运行时 OAuth 覆盖后，发行程序的 `doctor` 会列出已配置的客户端类型。未预置的构建也支持完整的运行时配置。运行时设置按客户端类型成对覆盖，仅设置一半会报错。测试使用合成参数和模拟传输。
