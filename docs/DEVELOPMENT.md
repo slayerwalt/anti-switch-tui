@@ -43,6 +43,10 @@ python3 scripts/package_release.py v0.1.7 temp/target/x86_64-unknown-linux-musl/
 
 GitHub 发布工作流在编译步骤从同名 Actions secrets 读取这四项，便于在日志中遮罩参数。每个新版本都需要相应的构建配置。新终端里清除运行时 OAuth 覆盖后，发行程序的 `doctor` 会列出已配置的客户端类型。未预置的构建也支持完整的运行时配置。运行时设置按客户端类型成对覆盖，仅设置一半会报错。测试使用合成参数和模拟传输。
 
+对于支持发行预置的版本（从 0.1.7 起），当前工作流会从压缩包安装程序，清除运行时 OAuth 覆盖，使用隔离路径和关闭的钥匙环执行 `doctor --json`。至少一类 RT 客户端配置就绪才进入 GitHub Release 发布步骤。此项检查验证配置已进入最终产物，具体 RT 是否匹配仍由 Google 在换取访问令牌时验证。
+
+补齐 v0.1.7 公开包缺失的客户端配置后，应递增补丁版本再发布。补发工作流会保留正式版本已有的同名附件，已安装 v0.1.7 的用户也要通过更高版本号才能收到更新。
+
 ## 周额度估算参考
 
 工具从 `--gemini-dir` 下的 `antigravity/conversations/` 和 `antigravity-cli/conversations/` 只读提取请求时间、模型和 Token 计数，并依据本机原生凭据文件的账号及修改时间判断用量归属。估算金额时使用模型对应的 API 参考费率。[参考实现和费率](https://github.com/WhiteBr1ck/agy-powertools/blob/3a647a0f1c1cd5b745c508c42ed7f9753d711b8c/lib/pricing.mjs#L7-L15)

@@ -92,6 +92,33 @@ jobs:
           tar -xzf "temp/releases/$package.tar.gz" -C "$TMPDIR/unpack"
           ANTI_SWITCH_INSTALL_DIR="$TMPDIR/bin" ANTI_SWITCH_PROFILE="$TMPDIR/profile" bash "$TMPDIR/unpack/$package/install.sh"
           "$TMPDIR/bin/anti-switch" update --help
+      - name: 验证正式安装包已预置 RT 客户端
+        shell: python
+        run: |
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          # 更早的版本没有这项诊断，保留历史发行包的补发入口。
+          version = tuple(map(int, os.environ["RELEASE_TAG"][1:].split(".")))
+          if version < (0, 1, 7):
+              sys.exit(0)
+
+          root = Path(os.environ["TMPDIR"])
+          state = root / "rt-release-check"
+          env = {key: value for key, value in os.environ.items() if not key.startswith("ANTI_SWITCH_OAUTH_")}
+          command = [
+              root / "bin/anti-switch",
+              "--data-dir", state / "store",
+              "--gemini-dir", state / "gemini",
+              "--config-dir", state / "config",
+              "--keyring", "off", "doctor", "--json",
+          ]
+          checks = json.loads(subprocess.check_output(command, env=env, timeout=15))
+          if not any(item["name"] == "RT 导入配置" and item["ok"] is True for item in checks):
+              sys.exit("正式安装包缺少预置的 RT 客户端，已停止发布。请在发行端配置与目标 RT 原授权匹配的桌面客户端后重新构建。")
       - name: 发布程序与安装脚本
         env:
           GH_TOKEN: ${{ github.token }}
