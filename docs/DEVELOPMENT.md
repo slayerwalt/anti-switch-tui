@@ -47,6 +47,18 @@ GitHub 发布工作流在编译步骤从同名 Actions secrets 读取这四项�
 
 补齐 v0.1.7 公开包缺失的客户端配置后，应递增补丁版本再发布。补发工作流会保留正式版本已有的同名附件，已安装 v0.1.7 的用户也要通过更高版本号才能收到更新。
 
+### 运行时覆盖 OAuth 客户端
+
+自己管理原授权应用的用户可以在运行时覆盖对应的客户端配置。在 Bash 中逐行执行以下命令，在提示出现后填入该应用的值，再从同一个终端启动 `anti-switch`。
+
+```bash
+read -rp 'OAuth 客户端 ID：' ANTI_SWITCH_OAUTH_CLIENT_ID
+read -rsp 'OAuth 客户端密钥：' ANTI_SWITCH_OAUTH_CLIENT_SECRET && echo
+export ANTI_SWITCH_OAUTH_CLIENT_ID ANTI_SWITCH_OAUTH_CLIENT_SECRET
+```
+
+如果 RT 最初是用 GCP / Vertex AI 专用客户端授权的，改用 `ANTI_SWITCH_OAUTH_GCP_CLIENT_ID` 和 `ANTI_SWITCH_OAUTH_GCP_CLIENT_SECRET`。换用自己新建的 OAuth 客户端时，需要通过它重新授权取得对应的 RT。
+
 ## 周额度估算参考
 
 工具从 `--gemini-dir` 下的 `antigravity/conversations/` 和 `antigravity-cli/conversations/` 只读提取请求时间、模型和 Token 计数，并依据本机原生凭据文件的账号及修改时间判断用量归属。估算金额时使用模型对应的 API 参考费率。[参考实现和费率](https://github.com/WhiteBr1ck/agy-powertools/blob/3a647a0f1c1cd5b745c508c42ed7f9753d711b8c/lib/pricing.mjs#L7-L15)

@@ -1,78 +1,123 @@
 # anti-switch-tui
 
-在 Linux 终端中保存和切换 Antigravity CLI（`agy`）与桌面客户端的账号，查看剩余额度。
+在 Linux 终端里管理多个 Antigravity 账号：保存登录、一键切换、查看剩余额度。同时支持 Antigravity CLI（`agy`）和桌面客户端。
 
 > **使用前请了解账号风险。** 这是非官方工具，与 Google 无关。导入 RT、续期登录、查询额度和模型测活会在官方程序之外使用 Antigravity 的登录凭据，[Antigravity 服务条款](https://antigravity.google/terms)禁止这种用法，账号的 Antigravity 使用权限可能因此被停用。请自行判断是否使用，尽量避免用于重要账号。
 
 ## 安装
 
-Linux x86_64 和 x86_64 WSL 可以直接安装最新稳定版。安装器使用 Bash、tar、gzip、flock 和 GNU coreutils，在线安装还需要 curl。
+支持 x86_64 的 Linux 和 WSL。
 
 ```bash
 curl -fsSL https://github.com/slayerwalt/anti-switch-tui/releases/latest/download/install.sh | bash
 ```
 
-也可以从 Release 下载 `anti-switch-v版本-linux-x86_64.tar.gz`，解压后进入包目录运行 `bash ./install.sh`。包内安装器可离线使用。[下载最新稳定版](https://github.com/slayerwalt/anti-switch-tui/releases/latest)
+安装完成后重新打开终端，输入 `anti-switch` 即可启动。想在当前终端立即使用，执行脚本最后打印的命令。
 
-安装器默认将程序放到 `~/.local/bin`。如果安装目录尚未出现在 `PATH` 中，脚本会为当前用户的 Bash、Zsh 或 Fish 写入启动配置。重新打开终端即可输入 `anti-switch`，也可执行脚本最后打印的命令，让当前终端立即生效。直接下载文件后，需要运行一次安装脚本才能完成这一步。
+程序默认安装到 `~/.local/bin`。如果该目录不在 `PATH` 中，脚本会自动写入 Bash、Zsh 或 Fish 的启动配置。可以用 `ANTI_SWITCH_INSTALL_DIR` 指定其他安装目录，用 `ANTI_SWITCH_PROFILE` 指定要写入的 shell 配置文件。
 
-自定义安装位置可设置 `ANTI_SWITCH_INSTALL_DIR`，自定义 shell 配置文件可设置 `ANTI_SWITCH_PROFILE`。
+**离线安装：** 从 [Releases](https://github.com/slayerwalt/anti-switch-tui/releases/latest) 下载 Linux x86_64 压缩包，解压后在包目录里运行 `bash ./install.sh`。
+
+安装脚本依赖 Bash、tar、gzip、flock 和 GNU coreutils，在线安装还需要 curl。
+
+## 快速上手
+
+1. 运行 `anti-switch` 打开界面。
+2. 用 `[` 或 `]` 选择要操作的目标：CLI、桌面客户端或两者，默认是 CLI。
+3. 添加账号：按 `a` 保存本机已登录的账号，或按 `i` 粘贴刷新令牌（Refresh Token，简称 RT）导入。
+4. 退出正在运行的 CLI 和桌面客户端，选中账号后按 `s` 切换，看到切换成功后再打开客户端。
+
+账号列表中的常用按键如下，完整列表按 `?` 查看。
+
+| 按键 | 作用 |
+| --- | --- |
+| `↑` `↓` | 选择账号 |
+| `[` `]` | 选择目标：CLI、桌面客户端或两者 |
+| `s` | 切换到选中的账号 |
+| `a` | 保存本机当前登录的账号 |
+| `i` | 用 RT 导入账号 |
+| `u` | 刷新选中账号的额度 |
+| `w` | 查看周额度估算 |
+| `Enter` | 查看可用模型 |
+| `e` / `d` | 修改别名 / 删除账号 |
+| `r` | 重新读取本机登录状态 |
+| `/` | 按别名或邮箱筛选 |
+| `q` | 退出 |
+
+## 添加账号
+
+### 保存本机已有的登录
+
+先用 `[` 或 `]` 选择目标，再按 `a`，直接回车即可保存，全程无需联网。新账号默认用邮箱命名，也可以先输入别名再回车。
+
+### 用 RT 导入
+
+按 `i`，粘贴 RT 后回车。程序会联网验证并取得邮箱，然后把账号加入列表。可以一次粘贴多个 RT，用空格或换行分隔。重复导入同一账号会更新原有记录，并保留别名。
+
+如果需要通过代理访问 Google，按 `Tab` 切到左侧菜单，进入“设置”后按 `p` 填写代理地址。
+
+## 切换账号
+
+邮箱旁的 `[CLI]` 和 `[客户端]` 标签表示对应端当前正在使用该账号，两端共用时会同时显示。CLI 和桌面客户端可能共用同一份登录，因此只切换其中一端时，另一端也可能跟着改变。
+
+每次切换前都会自动备份原来的登录。需要还原时，在左侧菜单进入“备份”，选中一项后按 `Enter`。
+
+## 查看额度
+
+选中账号后按 `u` 刷新。**Gemini** 和 **Claude & GPT** 各有 5 小时和周两项剩余额度，共四条进度条，其中 Claude 与 GPT 共用同一份额度。没有读数时显示“未知”。
+
+### 周额度估算
+
+按 `w` 可以查看整周和剩余的 Token 数量，以及折算的参考美元金额。
+
+剩余比例来自 Antigravity，Token 数量则由工具根据本机用量推算，需要先积累数据：刷新一次额度，在本机正常使用该账号，再刷新一次。同一份周额度至少有 3 次请求、剩余比例下降至少 1 个百分点后，才会给出估算。数据不足时，页面会说明原因。
+
+估算仅供参考。同时在其他设备上使用同一账号会降低准确性。美元金额按标准 API 参考费率折算，缺少费率时只显示 Token。
+
+## 命令行用法
+
+所有主要功能都可以在脚本中调用。
+
+```bash
+anti-switch list                          # 列出已保存的账号
+anti-switch current                       # 查看当前登录的账号
+anti-switch save 工作                     # 保存当前登录，别名可省略
+anti-switch import --stdin < tokens.txt   # 从文件导入 RT
+anti-switch switch 工作                   # 切换账号
+anti-switch switch 工作 --dry-run         # 只预览，不做改动
+anti-switch check 工作                    # 刷新并查看额度
+anti-switch check --all                   # 刷新所有账号的额度
+anti-switch backup list                   # 列出切换备份
+anti-switch doctor                        # 检查本机环境
+```
+
+命令默认操作 CLI。加上 `--target desktop` 操作桌面客户端，加上 `--target both` 同时操作两者，例如 `anti-switch --target desktop save`。
+
+`list`、`current`、`switch`、`check` 和 `doctor` 支持用 `--json` 输出结构化结果。其他选项见 `anti-switch --help`。
 
 ## 更新
 
 ```bash
 anti-switch update --check   # 查看是否有新版
-anti-switch update           # 有新版时下载并替换当前程序
+anti-switch update           # 更新到最新版
 ```
 
-从 **v0.1.5** 开始支持这两个命令。使用 v0.1.4 或更早版本时，先运行上面的安装脚本升级一次。更新器按版本号比较 GitHub 最新稳定版，只有发现更高版本才下载完整压缩包。校验新版能运行且版本号与标签一致后，才替换当前的可执行文件。账号、设置和备份均保存在原处。
+更新只替换程序本身，账号、设置和备份都会保留。
 
-## 使用
+## 常见问题
 
-### 用已有 RT 导入账号
+**提示钥匙环不可用**
 
-打开 `anti-switch`，按 `i`，粘贴已有的刷新令牌（Refresh Token，简称 RT），再按 `Enter`。发行包已配置匹配的 OAuth 客户端时，新机器上也只需输入 RT。程序会在后台向 Google 换取访问令牌、验证邮箱，然后把账号保存到列表。
+如果桌面客户端的登录保存在本机文件或 `state.vscdb` 中，可以加上 `--keyring off` 跳过钥匙环，例如 `anti-switch --target desktop --keyring off save`。
 
-命令行可以用 `anti-switch import --stdin` 从管道或重定向传入 RT。运行 `anti-switch doctor` 可以先查看“RT 导入配置”列出的客户端类型。
+**提示检测到正在运行的客户端**
 
-**v0.1.7 公开安装包缺少预置的 OAuth 客户端，请运行 `anti-switch update` 升级到 v0.1.8 或更高版本。** 使用 v0.1.7 时，单凭 RT 无法导入账号。已有账号在需要续期时也会停在 OAuth 步骤，额度显示“未知”。这条配置错误本身无法判断 RT 是否有效。
+切换前需要先退出 Antigravity CLI 和桌面客户端。程序不会自动结束它们。
 
-### 保存本机已有的登录
+**不确定问题出在哪里**
 
-在账号列表按 `[` 或 `]` 选择 CLI、桌面客户端或两者，默认为 CLI。按 `a`，直接按 `Enter` 保存。新账号默认用邮箱命名，缺少邮箱时用“本机账号”，重名时自动加序号。也可以输入自选别名后再回车。
+运行 `anti-switch doctor`，或在左侧菜单进入“诊断”，查看客户端路径、登录存储和钥匙环的检查结果。
 
-命令行中用 `anti-switch --target desktop current` 查看桌面客户端当前的登录，用 `anti-switch --target desktop save` 保存。读取和保存本机登录均可离线进行。省略别名会沿用同一账号已有的别名。v0.1.5 及更早版本需要填写别名，例如 `anti-switch --target desktop save 工作`。
+## 许可
 
-如果终端提示钥匙环不可用，而桌面客户端的登录保存在本机文件或 `state.vscdb`，可在上述 `current` 或 `save` 命令中加上 `--keyring off`，单独读取文件和数据库。
-
-### 切换到已导入或保存的账号
-
-退出正在运行的目标客户端，在 `anti-switch` 里按 `[` 或 `]` 选择 CLI、桌面客户端或两者，用上下键选中账号后按 `s`。看到切换成功后再打开客户端。
-
-邮箱旁的 `[CLI]` 和 `[客户端]` 标签表示对应端当前使用该账号。两端共用一个账号时会同时显示两个标签。按 `r` 可重新读取登录状态。
-
-在账号列表按 `u` 刷新额度，按 `?` 查看快捷键。命令行用法见 `anti-switch --help`。
-
-### 查看额度
-
-选中账号，按 `u` 刷新。**Gemini** 和 **Claude & GPT** 各显示 5 小时和周剩余额度，共四条进度条。Claude 与 GPT 共用同一额度池。缺少读数时显示“未知”。按 `Enter` 可查看具体模型清单。
-
-按 `w` 还可查看整周及剩余 Token 和参考美元金额。命令行运行 `anti-switch check <账号>` 可刷新并查看相同数据，`--json` 提供结构化结果。离线时可按 `w` 或运行 `anti-switch list --json` 查看缓存。
-
-剩余比例取自 Antigravity。首次刷新后，在本机正常使用该账号，再次刷新即可积累样本。同一周额度池至少有 3 次可归属到该账号的请求、剩余比例净降至少 1 个百分点时，工具用这段时间的 Token 用量除以降幅估算整周额度，再乘以当前剩余比例估算余额。
-
-模型金额按标准 API 参考费率折算。费率缺失时仍可估算 Token。账号归属不明或样本不足时，周额度页会给出等待原因。在另一台设备同时使用同一账号，会影响本机估算的准确性。
-
-### RT 导入或续期时提示需要 OAuth 参数
-
-如果提示“当前安装缺少 RT 导入与续期所需的 OAuth 客户端配置”，请向发行者确认适用于该 RT 的安装包。若 Google 拒绝 RT，请核对令牌是否仍有效，以及安装包是否支持其授权来源。
-
-自己管理原授权应用的用户也可以在运行时覆盖对应的客户端配置。在 Bash 中逐行执行以下命令，在提示出现后填入该应用的值。
-
-```bash
-read -rp 'OAuth 客户端 ID：' ANTI_SWITCH_OAUTH_CLIENT_ID
-read -rsp 'OAuth 客户端密钥：' ANTI_SWITCH_OAUTH_CLIENT_SECRET && echo
-export ANTI_SWITCH_OAUTH_CLIENT_ID ANTI_SWITCH_OAUTH_CLIENT_SECRET
-```
-
-在同一个终端启动 `anti-switch`。如果 RT 最初是用 GCP / Vertex AI 专用客户端授权的，可使用 `ANTI_SWITCH_OAUTH_GCP_CLIENT_ID` 和 `ANTI_SWITCH_OAUTH_GCP_CLIENT_SECRET`。换用自己新建的 OAuth 客户端时，需要通过它重新授权取得对应的 RT。
+本项目以 [MIT-0](LICENSE) 许可发布。第三方许可见 [LICENSES](LICENSES) 目录。
