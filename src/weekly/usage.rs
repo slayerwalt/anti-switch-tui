@@ -463,7 +463,10 @@ mod tests {
         assert_eq!(data.coverage(), Ok(0));
         let pools = BTreeMap::from([(Pool::Gemini, 1), (Pool::Argon, 1), (Pool::Partner, 1)]);
         let gemini = data.measure(Pool::Gemini, &pools, 0, 3);
-        assert_eq!((gemini.requests, gemini.tokens, gemini.unknown), (1, 160, 0));
+        assert_eq!(
+            (gemini.requests, gemini.tokens, gemini.unknown),
+            (1, 160, 0)
+        );
         assert!(!gemini.unpriced);
         assert!((gemini.cost - 0.00061).abs() < 1e-10);
         assert_eq!(data.measure(Pool::Argon, &pools, 0, 3).requests, 1);

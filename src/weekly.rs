@@ -43,7 +43,10 @@ pub enum WeeklyPending {
     Sampling,
     Unused,
     ReadFailed,
-    Insufficient { requests: u64, used: f64 },
+    Insufficient {
+        requests: u64,
+        used: f64,
+    },
 }
 
 impl WeeklyPending {
@@ -226,10 +229,7 @@ pub(crate) fn observe(
     let active: HashSet<_> = check
         .groups
         .iter()
-        .flat_map(|g| {
-            g.weekly_buckets()
-                .map(|b| (g.name.as_str(), b.id.as_str()))
-        })
+        .flat_map(|g| g.weekly_buckets().map(|b| (g.name.as_str(), b.id.as_str())))
         .collect();
     history.retain(|h| {
         h.reset_ms > now.saturating_sub(WEEK_MS)
@@ -317,8 +317,8 @@ fn cycle_tracker<'a>(
     let index = match previous {
         Some(i) if history[i].same_cycle(reset) => i,
         _ => {
-            let early_reset = previous
-                .is_some_and(|i| history[i].reset_ms > reset - WEEK_MS + RESET_JITTER_MS);
+            let early_reset =
+                previous.is_some_and(|i| history[i].reset_ms > reset - WEEK_MS + RESET_JITTER_MS);
             let new = WeeklyTracker {
                 group: group.into(),
                 bucket: bucket.into(),

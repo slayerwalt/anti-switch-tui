@@ -1,6 +1,6 @@
 [package]
 name = "anti-switch-cli"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2021"
 rust-version = "1.91"
 description = "Antigravity CLI 与桌面客户端的终端账号管理工具"
