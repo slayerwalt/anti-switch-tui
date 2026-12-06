@@ -290,9 +290,10 @@ impl AccountCheck {
                         _ => "  参考金额未知（样本缺少模型费率）".into(),
                     });
                     lines.push(format!(
-                        "  样本 {} 次请求，额度净降 {:.2} 个百分点",
+                        "  样本 {} 次请求，额度净降 {:.2} 个百分点；估算可信度：{}",
                         e.observed_requests,
-                        e.observed_fraction * 100.0
+                        e.observed_fraction * 100.0,
+                        e.confidence.label()
                     ));
                 }
                 None => lines.push(format!(

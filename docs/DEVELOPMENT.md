@@ -21,6 +21,8 @@ git push origin v0.1.5
 
 版本标签会触发 GitHub Actions。测试通过后，工作流构建 Linux x86_64 程序，核对标签与程序版本，并将压缩包和独立的 `install.sh` 上传到 GitHub Release。[发布工作流](../.github/workflows/release.yml)
 
+需要提供本版中文发行说明时，将说明保存到项目 `temp/` 下的文件，再使用 `git tag -a vX.Y.Z -F temp/release-notes.md` 创建附注标签。工作流会将标签说明用作新 Release 的正文；轻量标签使用中文更新提示和提交记录链接。
+
 已有标签需要补发时，可在 Actions 的“发布 Linux x86_64 版本”工作流中选择“Run workflow”并填写标签。也可以在 `main` 推送一条标题为 `release: v0.1.5` 的提交，替换为要补发的版本号。两种入口均检出指定标签的源码，并与该标签的其他发布任务互斥。
 
 打包脚本将仓库根目录的 `README.md` 原样收入压缩包。发布前确认其中只有最终用户需要的说明。[打包脚本](../scripts/package_release.py)
@@ -62,3 +64,19 @@ export ANTI_SWITCH_OAUTH_CLIENT_ID ANTI_SWITCH_OAUTH_CLIENT_SECRET
 ## 周额度估算参考
 
 工具从 `--gemini-dir` 下的 `antigravity/conversations/` 和 `antigravity-cli/conversations/` 只读提取请求时间、模型和 Token 计数，并依据本机原生凭据文件的账号及修改时间判断用量归属。估算金额时使用模型对应的 API 参考费率。[参考实现和费率](https://github.com/WhiteBr1ck/agy-powertools/blob/3a647a0f1c1cd5b745c508c42ed7f9753d711b8c/lib/pricing.mjs#L7-L15)
+
+`src/weekly.rs` 参考 [agy-powertools 的额度校准算法](https://github.com/WhiteBr1ck/agy-powertools/blob/main/lib/quota.mjs)，按账号和周额度桶分别采样。对能归属到该账号的连续区间，使用以下公式：
+
+```text
+整周 Token ≈ 区间内输入、缓存读取和输出 Token 总和 ÷ 周剩余比例的净降幅
+整周参考金额 ≈ 区间内按模型费率折算的金额 ÷ 同一净降幅
+剩余估值 ≈ 整周估值 × 当前周剩余比例
+```
+
+例如 3 次请求共 315 万 Token、参考费用 7.80 美元，周剩余比例从 97% 降至 91%，则整周约 5250 万 Token / 130 美元，剩余约 4777.5 万 Token / 118.30 美元。优先采用查询后的增量区间；只有本机用量来源覆盖整个本周区间时，才回退到从周起点累计的用量。无法解释的下跌会切断区间，后续请求不能补入之前的空缺。
+
+至少 3 次请求、净降幅 1 个百分点才能给出估值。新增的 `weekly_estimate.confidence` 遵循参考实现的阈值：费率不完整时为 `unknown`，费率完整且有效样本达到 8 次请求和 5 个百分点时为 `medium`，其余可估算样本为 `low`。该值根据实际用于估算的区间计算，不使用被舍弃的历史请求，也不表示统计置信区间。旧快照缺少字段时按 `unknown` 读取，下次查询重新计算。CLI `check` 的文本、JSON 和 TUI `w` 共用同一快照。
+
+每个桶保留最近 16 个区间，重扫同一时间范围以补收延迟保存的请求。`WeeklyTracker.prefix_start_ms` 记录初始周起点，使首次查询之前的迟到请求也可补收；读取范围截止于首次查询，后续请求不会被误算进初始用量。旧基线折入累计值时停止重扫该前缀，历史仍保持有界。跨周、提前重置或无法归属账号的用量不能被补入另一周期；旧历史缺少此字段时继续使用原校准值。
+
+验证使用项目 `temp/` 下的合成会话数据库和模拟账号服务。相关用例位于 `src/weekly/tests.rs`、`src/service.rs` 和 `src/tui/tests.rs`，`tests/pty_smoke.py` 验证实际终端中的展示与离线缓存读取。

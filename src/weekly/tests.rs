@@ -260,6 +260,7 @@ fn delayed_records_only_fill_their_billed_interval_and_eviction_preserves_calibr
         reset_ms: 100,
         base: Calibration::start(0, 0.97, None),
         readings: vec![],
+        prefix_start_ms: None,
     };
     assert!(tracker
         .record(1, 0.91, |_, _| Some(Usage::default()))
@@ -325,4 +326,238 @@ fn missing_ambiguous_disabled_and_expired_weekly_buckets_do_not_get_estimates() 
     assert_eq!(buckets[5].weekly_pending, Some(WeeklyPending::MissingCycle));
     assert!(buckets.iter().all(|b| b.weekly_estimate.is_none()));
     assert!(buckets[0].cycle((BASE + DAY) * 1000).is_none());
+}
+
+#[test]
+fn late_first_sample_usage_is_recovered_after_restart() {
+    let temp = crate::test_support::temp_dir();
+    let config = config(temp.path());
+    let user = crate::account::parse_credential(&serde_json::json!({
+        "refresh_token":"late-rt","access_token":"late-at","email":"late@example.test","expires_at":2_000_000_000
+    })).unwrap();
+    conversations(&config, &user);
+    // The native writer has not committed its completed requests yet.
+    for dir in ["antigravity", "antigravity-cli"] {
+        let path = config.gemini_dir.join(dir).join("conversations/fixture.db");
+        let writer = Connection::open(path).unwrap();
+        writer
+            .execute_batch("BEGIN; DELETE FROM gen_metadata; DELETE FROM steps; COMMIT;")
+            .unwrap();
+    }
+    let reset = BASE + 6 * DAY;
+    let mut history = vec![];
+    let mut first = reading(BASE + 61, 0.94, reset);
+    observe(&config, &user, &mut first, &mut history);
+    assert!(first.groups[0].buckets[0].weekly_estimate.is_none());
+
+    // Restore the same dated records only after the first quota sample.
+    for dir in ["antigravity", "antigravity-cli"] {
+        fs::remove_file(config.gemini_dir.join(dir).join("conversations/fixture.db")).unwrap();
+    }
+    conversations(&config, &user);
+    let mut second = reading(BASE + 80, 0.94, reset);
+    // A restart must not lose the interval that still needs backfilling.
+    let mut history = serde_json::from_slice(&serde_json::to_vec(&history).unwrap()).unwrap();
+    observe(&config, &user, &mut second, &mut history);
+    let estimate = second.groups[0].buckets[0]
+        .weekly_estimate
+        .as_ref()
+        .unwrap();
+    assert_eq!(estimate.observed_requests, 3);
+    assert_eq!(estimate.total_tokens, 52_500_000);
+    assert!((estimate.total_usd.unwrap() - 130.).abs() < 1e-8);
+}
+
+#[test]
+fn confidence_uses_the_priced_measured_segment_and_both_sample_thresholds() {
+    for (requests, drop, unpriced, expected) in [
+        (3, 0.01, false, WeeklyConfidence::Low),
+        (7, 0.20, false, WeeklyConfidence::Low),
+        (8, 0.049, false, WeeklyConfidence::Low),
+        (8, 0.05, false, WeeklyConfidence::Medium),
+        (8, 0.05, true, WeeklyConfidence::Unknown),
+    ] {
+        let sample = Segment {
+            drop,
+            usage: Usage {
+                requests,
+                tokens: 10_000,
+                cost: 1.0,
+                unpriced,
+            },
+        };
+        let estimate = sample.estimate(0.5).unwrap();
+        assert_eq!(estimate.confidence, expected);
+        assert_eq!(estimate.total_usd.is_none(), unpriced);
+    }
+
+    let mut calibration = Calibration::start(
+        0,
+        0.5,
+        Some(Usage {
+            requests: 40,
+            tokens: 10_000_000,
+            cost: 0.0,
+            unpriced: true,
+        }),
+    );
+    calibration.advance(
+        1,
+        0.484375,
+        Some(Usage {
+            requests: 8,
+            tokens: 8_400_000,
+            cost: 20.8,
+            unpriced: false,
+        }),
+    );
+    let low = calibration.estimate().unwrap();
+    assert_eq!(low.observed_requests, 8);
+    assert_eq!(low.confidence, WeeklyConfidence::Low);
+    assert!((low.total_usd.unwrap() - 20.8 * 64.0).abs() < 1e-8);
+    calibration.advance(
+        2,
+        0.4375,
+        Some(Usage {
+            requests: 1,
+            tokens: 1_050_000,
+            cost: 2.6,
+            unpriced: false,
+        }),
+    );
+    let medium = calibration.estimate().unwrap();
+    assert_eq!(medium.observed_requests, 9);
+    assert_eq!(medium.confidence, WeeklyConfidence::Medium);
+    assert_eq!(medium.total_tokens, 9_450_000 * 16);
+}
+
+#[test]
+fn prefix_backfill_cannot_include_later_usage_or_erase_a_remote_gap() {
+    let usage = Usage {
+        requests: 3,
+        tokens: 60_000,
+        cost: 6.0,
+        unpriced: false,
+    };
+    let mut tracker = WeeklyTracker {
+        group: "Gemini".into(),
+        bucket: "gemini-weekly".into(),
+        reset_ms: WEEK_MS,
+        base: Calibration::start(10, 0.8, None),
+        readings: vec![],
+        prefix_start_ms: Some(0),
+    };
+    assert!(tracker
+        .record(20, 0.8, |start, end| {
+            Some(if (start, end) == (10, 20) {
+                usage.clone()
+            } else {
+                Usage::default()
+            })
+        })
+        .is_none());
+    assert!(tracker
+        .record(30, 0.7, |_, _| Some(Usage::default()))
+        .is_none());
+    // A late prefix can establish whole-cycle coverage, but cannot explain the
+    // separate drop at (20, 30] that still has no local requests.
+    assert!(tracker
+        .record(40, 0.7, |start, end| {
+            Some(if (start, end) == (0, 10) {
+                usage.clone()
+            } else {
+                Usage::default()
+            })
+        })
+        .is_none());
+    let estimate = tracker
+        .record(50, 0.64, |start, end| {
+            Some(if (start, end) == (40, 50) {
+                usage.clone()
+            } else {
+                Usage::default()
+            })
+        })
+        .unwrap();
+    assert_eq!(estimate.total_tokens, 1_000_000);
+    assert_eq!(estimate.observed_requests, 3);
+    assert!((estimate.total_usd.unwrap() - 100.).abs() < 1e-8);
+}
+
+#[test]
+fn recovered_prefix_stays_bounded_survives_missing_history_and_can_be_repriced() {
+    let usage = Usage {
+        requests: 8,
+        tokens: 100_000,
+        cost: 10.0,
+        unpriced: false,
+    };
+    let mut tracker = WeeklyTracker {
+        group: "Gemini".into(),
+        bucket: "gemini-weekly".into(),
+        reset_ms: WEEK_MS,
+        base: Calibration::start(
+            10,
+            0.9,
+            Some(Usage {
+                cost: 0.0,
+                unpriced: true,
+                ..usage.clone()
+            }),
+        ),
+        readings: vec![],
+        prefix_start_ms: Some(0),
+    };
+    let estimate = tracker
+        .record(20, 0.9, |start, end| {
+            Some(if (start, end) == (0, 10) {
+                usage.clone()
+            } else {
+                Usage::default()
+            })
+        })
+        .unwrap();
+    assert_eq!(estimate.confidence, WeeklyConfidence::Medium);
+    assert!((estimate.total_usd.unwrap() - 100.).abs() < 1e-8);
+    for at in 21..60 {
+        // Empty/partial rescans must not shrink an already measured prefix.
+        let estimate = tracker
+            .record(at, 0.9, |_, _| Some(Usage::default()))
+            .unwrap();
+        assert_eq!(estimate.total_tokens, 1_000_000);
+        assert_eq!(estimate.observed_requests, 8);
+    }
+    assert_eq!(tracker.readings.len(), RECHECK_INTERVALS);
+    assert_eq!(tracker.prefix_start_ms, None);
+    assert!(tracker.scan_start() > 10);
+    let mut restored: WeeklyTracker =
+        serde_json::from_slice(&serde_json::to_vec(&tracker).unwrap()).unwrap();
+    assert_eq!(
+        restored.record(60, 0.9, |_, _| None).unwrap().total_tokens,
+        1_000_000
+    );
+    // A full reset invalidates all old usage even if the reset timestamp jitters.
+    assert!(restored.record(61, 1.0, |_, _| None).is_none());
+}
+
+#[test]
+fn old_snapshots_and_trackers_remain_readable() {
+    let estimate: WeeklyEstimate = serde_json::from_value(serde_json::json!({
+        "total_tokens":1000,"remaining_tokens":500,"total_usd":null,"remaining_usd":null,
+        "observed_requests":3,"observed_fraction":0.1
+    }))
+    .unwrap();
+    assert_eq!(estimate.confidence, WeeklyConfidence::Unknown);
+    let tracker = WeeklyTracker {
+        group: "Gemini".into(),
+        bucket: "gemini-weekly".into(),
+        reset_ms: WEEK_MS,
+        base: Calibration::start(10, 1.0, None),
+        readings: vec![],
+        prefix_start_ms: None,
+    };
+    let saved = serde_json::to_value(tracker).unwrap();
+    assert!(saved.get("prefix_start_ms").is_none());
+    let restored: WeeklyTracker = serde_json::from_value(saved).unwrap();
+    assert_eq!(restored.scan_start(), 10);
 }

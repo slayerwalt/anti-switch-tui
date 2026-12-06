@@ -999,6 +999,7 @@ fn weekly_dialog_reads_selected_cached_bucket_and_works_offline() {
         remaining_usd: Some(32.5),
         observed_requests: 3,
         observed_fraction: 0.06,
+        confidence: crate::weekly::WeeklyConfidence::Low,
     });
     app.accounts[0].check = Some(check);
     assert!(app.on_key(key(KeyCode::Char('w'))).is_none());
@@ -1012,6 +1013,7 @@ fn weekly_dialog_reads_selected_cached_bucket_and_works_offline() {
         "130.00 美元",
         "32.50 美元",
         "3 次请求",
+        "估算可信度：低",
     ] {
         assert!(body.contains(expected));
     }

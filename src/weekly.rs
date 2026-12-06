@@ -16,6 +16,29 @@ use usage::{LocalUsage, Pool};
 
 const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const RECHECK_INTERVALS: usize = 16;
+const MIN_REQUESTS: u64 = 3;
+const MIN_DROP: f64 = 0.01;
+
+/// 按 agy-powertools 的样本阈值标记可信度；不是统计置信区间。
+/// 缺少参考费率时保持未知。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeeklyConfidence {
+    #[default]
+    Unknown,
+    Low,
+    Medium,
+}
+
+impl WeeklyConfidence {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "未知",
+            Self::Low => "低",
+            Self::Medium => "中",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WeeklyEstimate {
@@ -25,6 +48,8 @@ pub struct WeeklyEstimate {
     pub remaining_usd: Option<f64>,
     pub observed_requests: u64,
     pub observed_fraction: f64,
+    #[serde(default)]
+    pub confidence: WeeklyConfidence,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,12 +106,22 @@ impl Segment {
     }
 
     fn estimate(&self, remaining: f64) -> Option<WeeklyEstimate> {
-        if self.drop + 1e-12 < 0.01 || self.usage.requests < 3 || self.usage.tokens == 0 {
+        if self.drop + 1e-12 < MIN_DROP
+            || self.usage.requests < MIN_REQUESTS
+            || self.usage.tokens == 0
+        {
             return None;
         }
         let tokens = self.usage.tokens as f64 / self.drop;
         let usd =
             (!self.usage.unpriced && self.usage.cost > 0.0).then(|| self.usage.cost / self.drop);
+        let confidence = if usd.is_none() {
+            WeeklyConfidence::Unknown
+        } else if self.drop + 1e-12 >= 0.05 && self.usage.requests >= 8 {
+            WeeklyConfidence::Medium
+        } else {
+            WeeklyConfidence::Low
+        };
         Some(WeeklyEstimate {
             total_tokens: tokens.round() as u64,
             remaining_tokens: (tokens * remaining).round() as u64,
@@ -94,6 +129,7 @@ impl Segment {
             remaining_usd: usd.map(|total| total * remaining),
             observed_requests: self.usage.requests,
             observed_fraction: self.drop,
+            confidence,
         })
     }
 }
@@ -108,6 +144,10 @@ pub struct WeeklyTracker {
     reset_ms: i64,
     base: Calibration,
     readings: Vec<Reading>,
+    // Recheck the initial cycle prefix while the original baseline is retained.
+    // Older stores omit this field and keep their existing calibration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix_start_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -185,6 +225,10 @@ impl Calibration {
 }
 
 impl WeeklyTracker {
+    fn scan_start(&self) -> i64 {
+        self.prefix_start_ms.unwrap_or(self.base.at_ms)
+    }
+
     fn same_cycle(&self, reset: i64) -> bool {
         self.reset_ms.abs_diff(reset) <= 60_000
     }
@@ -214,6 +258,25 @@ impl WeeklyTracker {
             });
         }
 
+        // Requests completed before the first reading can be flushed later too.
+        // Never substitute newer usage or a partial rescan for this exact prefix.
+        if let Some(usage) = self
+            .prefix_start_ms
+            .and_then(|start| measure(start, self.base.at_ms))
+        {
+            if self.base.remaining < 1.0
+                && usage.tokens > 0
+                && self.base.prefix.as_ref().is_none_or(|prefix| {
+                    usage.requests >= prefix.usage.requests && usage.tokens >= prefix.usage.tokens
+                })
+            {
+                self.base.prefix = Some(Segment {
+                    drop: 1.0 - self.base.remaining,
+                    usage,
+                });
+            }
+        }
+
         // Native writers can flush a completed request after our first scan.
         // Reevaluate its actual interval; a later request cannot fill an earlier gap.
         let mut current = self.base.clone();
@@ -231,6 +294,7 @@ impl WeeklyTracker {
             current.advance(reading.at_ms, reading.remaining, reading.usage.clone());
             if trim && index == 0 {
                 self.base = current.clone();
+                self.prefix_start_ms = None;
             }
         }
         if trim {
@@ -287,7 +351,7 @@ pub(crate) fn observe(
                 history
                     .iter()
                     .find(|h| h.group == *name && h.bucket == b.id && h.same_cycle(reset))
-                    .map_or(reset - WEEK_MS, |h| h.base.at_ms),
+                    .map_or(reset - WEEK_MS, WeeklyTracker::scan_start),
             )
         })
         .min();
@@ -349,11 +413,10 @@ fn calibrate(
                     let start = reset - WEEK_MS;
                     // An early reset can overlap the preceding cycle. Start a
                     // new baseline rather than counting the same requests twice.
-                    let usage = if previous.is_some_and(|i| history[i].reset_ms > start) {
-                        None
-                    } else {
-                        measure(start, now)
-                    };
+                    let prefix_start_ms = previous
+                        .is_none_or(|i| history[i].reset_ms <= start)
+                        .then_some(start);
+                    let usage = prefix_start_ms.and_then(|start| measure(start, now));
                     if usage.is_none() {
                         bucket.weekly_pending = Some(WeeklyPending::UnattributedUsage);
                     }
@@ -365,6 +428,7 @@ fn calibrate(
                         reset_ms: reset,
                         base,
                         readings: Vec::new(),
+                        prefix_start_ms: prefix_start_ms.filter(|_| fraction < 1.0),
                     };
                     if let Some(i) = previous {
                         history[i] = new;

@@ -126,7 +126,13 @@ jobs:
           tag="$RELEASE_TAG"
           archive="temp/releases/anti-switch-$tag-linux-x86_64.tar.gz"
           if ! release=$(gh release view "$tag" --json isDraft,assets); then
-            gh release create "$tag" --draft --verify-tag --generate-notes --title "anti-switch $tag"
+            notes="$TMPDIR/release-notes.md"
+            if [[ $(git cat-file -t "refs/tags/$tag") == tag ]]; then
+              git for-each-ref --format='%(contents)' "refs/tags/$tag" > "$notes"
+            else
+              printf '本版本的更改详见[提交记录](https://github.com/slayerwalt/anti-switch-tui/commits/%s)。\n\n已有用户可运行 `anti-switch update` 更新。\n' "$tag" > "$notes"
+            fi
+            gh release create "$tag" --draft --verify-tag --notes-file "$notes" --title "anti-switch $tag"
             release='{"isDraft":true}'
           fi
           if jq -e '.isDraft' <<< "$release" > /dev/null; then
