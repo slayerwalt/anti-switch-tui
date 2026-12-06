@@ -1148,8 +1148,10 @@ mod rt_import_tests {
                 .total_tokens,
             52_500_000
         );
-        assert!(result.detail().contains("130.00 美元"));
-        assert!(result.detail().contains("估算可信度：低"));
+        assert!(result
+            .detail()
+            .contains("整周 ≈ $130 / 52.5M Token\n  剩余 ≈ $118 / 47.8M Token"));
+        assert!(result.detail().contains("依据：3 次请求，用掉 6.0%"));
         let reimport = service
             .import_rt_with_checks(
                 "1//quota-fixture",
@@ -1162,11 +1164,6 @@ mod rt_import_tests {
             .unwrap();
         assert_eq!(reimport.updated, ["工作"]);
         let snapshot = service.list().unwrap().remove(0).check.unwrap();
-        assert_eq!(
-            serde_json::to_value(&snapshot).unwrap()["groups"][0]["buckets"][0]["weekly_estimate"]
-                ["confidence"],
-            "low"
-        );
         assert_eq!(
             serde_json::to_value(snapshot).unwrap()["groups"][0]["buckets"][0]["weekly_estimate"]
                 ["remaining_tokens"],

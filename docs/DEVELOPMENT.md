@@ -63,20 +63,21 @@ export ANTI_SWITCH_OAUTH_CLIENT_ID ANTI_SWITCH_OAUTH_CLIENT_SECRET
 
 ## 周额度估算参考
 
-工具从 `--gemini-dir` 下的 `antigravity/conversations/` 和 `antigravity-cli/conversations/` 只读提取请求时间、模型和 Token 计数，并依据本机原生凭据文件的账号及修改时间判断用量归属。估算金额时使用模型对应的 API 参考费率。[参考实现和费率](https://github.com/WhiteBr1ck/agy-powertools/blob/3a647a0f1c1cd5b745c508c42ed7f9753d711b8c/lib/pricing.mjs#L7-L15)
-
-`src/weekly.rs` 参考 [agy-powertools 的额度校准算法](https://github.com/WhiteBr1ck/agy-powertools/blob/main/lib/quota.mjs)，按账号和周额度桶分别采样。对能归属到该账号的连续区间，使用以下公式：
+工具从 `--gemini-dir` 下的 `antigravity/conversations/` 和 `antigravity-cli/conversations/` 只读 `steps` 表的步骤元数据。每次模型调用在字段 9（压缩调用在字段 28.2）记录模型编号、Token 计数和请求 ID，字段 8、7、1 记录时间。`gen_metadata` 的生成记录带有完整提示词，单条可超过 16 MiB，只在遇到未知模型编号时用来查模型名。单条无法解码的记录会被跳过。用量归属依据本机原生凭据文件的账号及修改时间，金额按模型的 API 参考费率折算。[参考实现和费率](https://github.com/WhiteBr1ck/agy-powertools/blob/3a647a0f1c1cd5b745c508c42ed7f9753d711b8c/lib/pricing.mjs#L7-L15)
 
 ```text
-整周 Token ≈ 区间内输入、缓存读取和输出 Token 总和 ÷ 周剩余比例的净降幅
-整周参考金额 ≈ 区间内按模型费率折算的金额 ÷ 同一净降幅
-剩余估值 ≈ 整周估值 × 当前周剩余比例
+整周 ≈ 本机用量 ÷ 这些用量对应的剩余比例降幅
+剩余 ≈ 整周 × 当前剩余比例
 ```
 
-例如 3 次请求共 315 万 Token、参考费用 7.80 美元，周剩余比例从 97% 降至 91%，则整周约 5250 万 Token / 130 美元，剩余约 4777.5 万 Token / 118.30 美元。优先采用查询后的增量区间；只有本机用量来源覆盖整个本周区间时，才回退到从周起点累计的用量。无法解释的下跌会切断区间，后续请求不能补入之前的空缺。
+[agy-powertools](https://github.com/WhiteBr1ck/agy-powertools/blob/main/lib/quota.mjs) 在客户端内每分钟和每轮对话后采样，本工具只在刷新时采样，因此以周期起点为主要基线。周期从第一次请求开始，持续 7 天，重置时间减 7 天即周期起点。`src/weekly.rs` 为每个周额度桶保存本周期的刷新读数（时间和剩余比例），每次刷新都重新读取本机记录并计算：
 
-至少 3 次请求、净降幅 1 个百分点才能给出估值。新增的 `weekly_estimate.confidence` 遵循参考实现的阈值：费率不完整时为 `unknown`，费率完整且有效样本达到 8 次请求和 5 个百分点时为 `medium`，其余可估算样本为 `low`。该值根据实际用于估算的区间计算，不使用被舍弃的历史请求，也不表示统计置信区间。旧快照缺少字段时按 `unknown` 读取，下次查询重新计算。CLI `check` 的文本、JSON 和 TUI `w` 共用同一快照。
+1. 本机凭据在周期起点前已登录该账号时，以周期起点（剩余 100%）为第一个读数；否则从换登录后的第一个读数开始。上一周期在本周期起点之后才结束（提前重置），或本周期内出现 100% 的读数时，也不使用周期起点。
+2. 相邻读数之间剩余比例下降超过 0.1 个百分点却没有本机请求，或含有无法对应额度桶的模型时，该区间视为其他设备的用量，整段排除。
+3. 其余连续区间按净降幅累计。至少 3 次请求、净降幅 1 个百分点才给出估算，否则返回样本的请求数和降幅。
 
-每个桶保留最近 16 个区间，重扫同一时间范围以补收延迟保存的请求。`WeeklyTracker.prefix_start_ms` 记录初始周起点，使首次查询之前的迟到请求也可补收；读取范围截止于首次查询，后续请求不会被误算进初始用量。旧基线折入累计值时停止重扫该前缀，历史仍保持有界。跨周、提前重置或无法归属账号的用量不能被补入另一周期；旧历史缺少此字段时继续使用原校准值。
+延迟保存的请求会在下次刷新时计入其计费时间所在的区间。每个桶最多保留 64 个读数。
 
-验证使用项目 `temp/` 下的合成会话数据库和模拟账号服务。相关用例位于 `src/weekly/tests.rs`、`src/service.rs` 和 `src/tui/tests.rs`，`tests/pty_smoke.py` 验证实际终端中的展示与离线缓存读取。
+例如本周 3 次请求共 3.15M Token、参考费用 $7.80。第一次刷新时剩余 97%，这 3% 没有本机请求，予以排除；第二次刷新时剩余 91%，则整周约 52.5M Token / $130，剩余约 47.8M Token / $118。
+
+验证使用项目 `temp/` 下的合成会话数据库和模拟账号服务。相关用例位于 `src/weekly/tests.rs`、`src/weekly/usage.rs`、`src/service.rs` 和 `src/tui/tests.rs`，`tests/pty_smoke.py` 验证实际终端中的展示与离线缓存读取。

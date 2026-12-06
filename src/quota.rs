@@ -276,35 +276,32 @@ impl AccountCheck {
                 percentage(b.remaining_fraction),
                 reset_time(b.reset_time.as_deref())
             ));
-            match &b.weekly_estimate {
-                Some(e) => {
+            match (&b.weekly_estimate, b.weekly_pending) {
+                (Some(e), _) => {
+                    let (total, left) = match (e.total_usd, e.remaining_usd) {
+                        (Some(total), Some(left)) => (usd(total), usd(left)),
+                        _ => Default::default(),
+                    };
                     lines.push(format!(
-                        "  整周约 {} Token，剩余约 {} Token",
-                        token_amount(e.total_tokens),
+                        "  整周 ≈ {total}{} Token",
+                        token_amount(e.total_tokens)
+                    ));
+                    lines.push(format!(
+                        "  剩余 ≈ {left}{} Token",
                         token_amount(e.remaining_tokens)
                     ));
-                    lines.push(match (e.total_usd, e.remaining_usd) {
-                        (Some(total), Some(left)) => {
-                            format!("  参考金额约 {total:.2} 美元，剩余约 {left:.2} 美元")
-                        }
-                        _ => "  参考金额未知（样本缺少模型费率）".into(),
-                    });
                     lines.push(format!(
-                        "  样本 {} 次请求，额度净降 {:.2} 个百分点；估算可信度：{}",
+                        "  依据：{} 次请求，用掉 {:.1}%",
                         e.observed_requests,
-                        e.observed_fraction * 100.0,
-                        e.confidence.label()
+                        e.observed_fraction * 100.0
                     ));
                 }
-                None => lines.push(format!(
-                    "  Token 和参考金额待估算。{}",
-                    b.weekly_pending
-                        .map_or("请按 u 或运行 check 刷新采样。", |s| s.label())
-                )),
+                (None, Some(pending)) => lines.push(format!("  {}", pending.label())),
+                (None, None) => lines.push("  尚未估算".into()),
             }
         }
         if lines.is_empty() {
-            lines.push("尚无可用的周额度桶，可刷新额度后再查看。".into());
+            lines.push("暂无周额度数据".into());
         }
         lines.join("\n")
     }
@@ -423,10 +420,19 @@ fn checked_time(value: i64) -> String {
         .unwrap_or_else(|| "未知".into())
 }
 fn token_amount(tokens: u64) -> String {
+    let millions = tokens as f64 / 1_000_000.0;
     match tokens {
-        0..10_000 => tokens.to_string(),
-        10_000..100_000_000 => format!("{:.2} 万", tokens as f64 / 10_000.0),
-        _ => format!("{:.2} 亿", tokens as f64 / 100_000_000.0),
+        0..10_000_000 => format!("{millions:.2}M"),
+        10_000_000..100_000_000 => format!("{millions:.1}M"),
+        _ => format!("{millions:.0}M"),
+    }
+}
+/// Reference dollars with a trailing separator, ready to precede tokens.
+fn usd(value: f64) -> String {
+    if value >= 10.0 {
+        format!("${value:.0} / ")
+    } else {
+        format!("${value:.2} / ")
     }
 }
 pub(crate) fn reset_time(value: Option<&str>) -> String {

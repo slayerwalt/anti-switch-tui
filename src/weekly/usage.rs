@@ -1,7 +1,8 @@
-//! Read numeric usage metadata from native conversation databases. No chat
-//! content, login database, keyring, or Powertools installation is needed.
+//! Read per-request usage numbers from native conversation databases. Only the
+//! small step records are decoded; no chat content, login database, keyring,
+//! or Powertools installation is needed.
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs, io,
     path::Path,
     time::{Duration, UNIX_EPOCH},
@@ -10,11 +11,11 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use rusqlite::{Connection, OpenFlags};
 
-use super::Usage;
+use super::{Usage, WeeklyPending};
 use crate::{
     model::{AppConfig, Credential, Target},
     platform,
-    protocol::{fields, read_varint, Field, Value},
+    protocol::{any_fields, Field, Value},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -86,13 +87,17 @@ struct Event {
 #[derive(Default)]
 pub(super) struct LocalUsage {
     since: Option<i64>,
+    failed: bool,
     events: Vec<Event>,
 }
 
 impl LocalUsage {
     pub(super) fn read(config: &AppConfig, credential: &Credential, start: i64, now: i64) -> Self {
         // An unreadable source must never turn a partial sum into a full budget.
-        Self::load(config, credential, start, now).unwrap_or_default()
+        Self::load(config, credential, start, now).unwrap_or_else(|_| Self {
+            failed: true,
+            ..Self::default()
+        })
     }
 
     fn load(config: &AppConfig, credential: &Credential, start: i64, now: i64) -> Result<Self> {
@@ -155,38 +160,48 @@ impl LocalUsage {
         events.sort_unstable_by_key(|e| e.billed_ms);
         Ok(Self {
             since: matched.then_some(since),
+            failed: false,
             events,
         })
     }
 
+    /// The time from which local records hold all of this account's usage.
+    pub(super) fn coverage(&self) -> Result<i64, WeeklyPending> {
+        if self.failed {
+            return Err(WeeklyPending::ReadFailed);
+        }
+        self.since.ok_or(WeeklyPending::UnattributedUsage)
+    }
+
+    /// Sums the usage of one bucket billed in `(start, end]`.
     pub(super) fn measure(
         &self,
         wanted: Pool,
         pools: &BTreeMap<Pool, usize>,
         start: i64,
         end: i64,
-    ) -> Option<Usage> {
-        if self.since? > start || end < start {
-            return None;
-        }
+    ) -> Usage {
         let mut sum = Usage::default();
         let from = self.events.partition_point(|e| e.billed_ms <= start);
         for e in self.events[from..]
             .iter()
             .take_while(|e| e.billed_ms <= end)
         {
-            let pool = e.pool?;
+            let Some(pool) = e.pool else {
+                sum.unknown += 1;
+                continue;
+            };
+            // A model without its own bucket draws from the Gemini one.
             let pool = if pool != Pool::Partner && !pools.contains_key(&pool) {
                 Pool::Gemini
             } else {
                 pool
             };
-            if pool != wanted {
-                continue;
+            if pool == wanted {
+                sum.add(&e.usage);
             }
-            sum.add(&e.usage);
         }
-        Some(sum)
+        sum
     }
 }
 
@@ -205,7 +220,7 @@ fn modified_ms(path: &Path) -> Result<i64> {
 struct Message<'a>(Vec<Field<'a>>);
 impl<'a> Message<'a> {
     fn parse(data: &'a [u8]) -> Result<Self> {
-        Ok(Self(fields(data)?))
+        Ok(Self(any_fields(data)?))
     }
     fn bytes(&self, n: u64) -> Option<&'a [u8]> {
         self.0.iter().find_map(|f| match f.value {
@@ -288,94 +303,52 @@ impl Tokens {
                 tokens: self.input + self.cache + self.output,
                 cost: cost.unwrap_or(0.0),
                 unpriced: cost.is_none(),
+                unknown: 0,
             },
         }
     }
 }
 
-fn step_indices(generation: &Message<'_>) -> Result<Vec<u64>> {
-    let mut steps = Vec::new();
-    for f in generation.0.iter().filter(|f| f.number == 2) {
-        match f.value {
-            Value::Number(idx) => steps.push(idx),
-            Value::Bytes(bytes) => {
-                let mut cursor = 0;
-                while cursor < bytes.len() {
-                    steps.push(read_varint(bytes, &mut cursor)?);
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(steps)
-}
-
-struct Checkpoint {
-    idx: u64,
+struct Request {
     id: String,
     model: Option<u64>,
-    end: i64,
+    billed_ms: i64,
     tokens: Tokens,
 }
 
-#[derive(Default)]
-struct Steps {
-    times: HashMap<u64, i64>,
-    checkpoints: Vec<Checkpoint>,
-}
-
-fn read_steps(db: &Connection, conversation: &str, since: i64, now: i64) -> Result<Steps> {
-    let mut steps = Steps::default();
-    let has_type: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('steps') WHERE name='step_type')",
-        [],
-        |r| r.get(0),
-    )?;
-    let query = if has_type {
-        "SELECT idx, metadata, step_type FROM steps"
-    } else {
-        "SELECT idx, metadata, 0 FROM steps"
-    };
-    let mut stmt = db.prepare(query)?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let idx = row.get::<_, u64>(0)?;
-        let meta = Message::parse(row.get_ref(1)?.as_blob_or_null()?.unwrap_or_default())?;
-        let start = meta.millis(1)?;
-        if let Some(start) = start {
-            steps.times.insert(idx, start);
+impl Request {
+    /// Reads the usage a step records for its model call, if it made one.
+    fn read(conversation: &str, idx: u64, metadata: &[u8]) -> Result<Option<Self>> {
+        let meta = Message::parse(metadata)?;
+        let mut usage = meta.nested(9)?;
+        if [2, 3, 5].iter().all(|n| usage.number(*n).unwrap_or(0) == 0) {
+            // Compaction calls mirror their usage here.
+            usage = meta.nested(28)?.nested(2)?;
         }
-        if row.get::<_, Option<i64>>(2)? == Some(23) {
-            let end = meta
-                .millis(8)?
-                .or(meta.millis(7)?)
-                .or(start)
-                .or(meta.millis(32)?);
-            let Some(end) = end.filter(|t| since < *t && *t <= now) else {
-                continue;
-            };
-            let mut usage = meta.nested(9)?;
-            if [2, 3, 5].iter().all(|n| usage.number(*n).unwrap_or(0) == 0) {
-                usage = meta.nested(28)?.nested(2)?;
-            }
-            if let Some(tokens) = Tokens::read(&usage)? {
-                let id = usage
-                    .text(7)
-                    .or(usage.text(11))
-                    .or(meta.text(35))
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{conversation}:step:{idx}"));
-                steps.checkpoints.push(Checkpoint {
-                    idx,
-                    id,
-                    model: usage.number(1),
-                    end,
-                    tokens,
-                });
-            }
-        }
+        let Some(tokens) = Tokens::read(&usage)? else {
+            return Ok(None);
+        };
+        let billed = meta
+            .millis(8)?
+            .or(meta.millis(7)?)
+            .or(meta.millis(1)?)
+            .or(meta.millis(32)?);
+        let Some(billed_ms) = billed else {
+            return Ok(None);
+        };
+        let id = usage
+            .text(7)
+            .or(usage.text(11))
+            .or(meta.text(35))
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{conversation}:step:{idx}"));
+        Ok(Some(Self {
+            id,
+            model: usage.number(1),
+            billed_ms,
+            tokens,
+        }))
     }
-    Ok(steps)
 }
 
 fn read_database(
@@ -388,82 +361,77 @@ fn read_database(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    db.busy_timeout(Duration::from_millis(250))?;
+    db.busy_timeout(Duration::from_millis(1000))?;
     let db = db.transaction()?;
     let conversation = path
         .file_name()
         .and_then(|n| n.to_str())
         .context("会话文件名无效")?;
-    let Steps { times, checkpoints } = read_steps(&db, conversation, since, now)?;
-    let mut covered = HashSet::new();
-    let mut models_by_step = BTreeMap::new();
-    let mut stmt = db.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let g = Message::parse(row.get_ref(1)?.as_blob_or_null()?.unwrap_or_default())?;
-        let steps = step_indices(&g)?;
-        let start = steps.iter().filter_map(|i| times.get(i)).min().copied();
-        let chat = g.nested(1)?;
-        let usage = chat.nested(4)?;
-        let model = chat
-            .text(21)
-            .or(chat.text(19))
-            .unwrap_or_else(|| enum_model(chat.number(3)));
-        if !checkpoints.is_empty() && !model.is_empty() {
-            if let Some(idx) = steps.iter().max() {
-                models_by_step.insert(*idx, (chat.number(3), model.to_owned()));
-            }
-        }
-        covered.extend(steps);
-        let Some(tokens) = Tokens::read(&usage)? else {
-            continue;
-        };
-        let start = start.context("用量缺少请求时间")?;
-        let billed_ms = start
-            .saturating_add(chat.millis(11)?.unwrap_or(0))
-            .saturating_add(chat.millis(12)?.unwrap_or(0));
-        if billed_ms <= since || billed_ms > now {
-            continue;
-        }
-        let mut id = None;
-        for f in chat.0.iter().filter(|f| f.number == 20) {
-            if let Value::Bytes(b) = f.value {
-                let entry = Message::parse(b)?;
-                if entry.text(1) == Some("request_id") {
-                    id = entry.text(2);
-                    break;
+    let mut requests = Vec::new();
+    {
+        let mut stmt = db.prepare("SELECT idx, metadata FROM steps")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let idx = row.get::<_, u64>(0)?;
+            let Ok(Some(metadata)) = row.get_ref(1)?.as_blob_or_null() else {
+                continue;
+            };
+            // A record that cannot be decoded is skipped on its own.
+            if let Ok(Some(request)) = Request::read(conversation, idx, metadata) {
+                if since < request.billed_ms && request.billed_ms <= now {
+                    requests.push(request);
                 }
             }
         }
-        let idx = row.get::<_, u64>(0)?;
-        events
-            .entry(
-                id.map(str::to_owned)
-                    .unwrap_or_else(|| format!("{conversation}:gen:{idx}")),
-            )
-            .or_insert_with(|| tokens.event(billed_ms, model));
     }
-    for cp in checkpoints {
-        if covered.contains(&cp.idx) {
-            continue;
-        }
-        // Some compaction records carry only a model enum, or omit it. Use
-        // the recorded preceding generation when the conversation identifies it.
-        let known = enum_model(cp.model);
-        let model = if known.is_empty() {
-            models_by_step
-                .range(..cp.idx)
-                .rev()
-                .find(|(_, (tag, _))| cp.model.is_none() || cp.model == *tag)
-                .map_or("", |(_, (_, name))| name.as_str())
-        } else {
-            known
+    let names = if requests.iter().any(|r| enum_model(r.model).is_empty()) {
+        generation_models(&db)
+    } else {
+        HashMap::new()
+    };
+    for request in requests {
+        let model = match enum_model(request.model) {
+            "" => request
+                .model
+                .and_then(|n| names.get(&n))
+                .map_or("", String::as_str),
+            known => known,
         };
         events
-            .entry(cp.id)
-            .or_insert_with(|| cp.tokens.event(cp.end, model));
+            .entry(request.id)
+            .or_insert_with(|| request.tokens.event(request.billed_ms, model));
     }
     Ok(())
+}
+
+/// Names for model numbers this version does not know. Generation records
+/// also hold the whole prompt, so they are read only when a step needs one.
+fn generation_models(db: &Connection) -> HashMap<u64, String> {
+    let mut names = HashMap::new();
+    let Ok(mut stmt) = db.prepare("SELECT data FROM gen_metadata") else {
+        return names;
+    };
+    let Ok(mut rows) = stmt.query([]) else {
+        return names;
+    };
+    while let Ok(Some(row)) = rows.next() {
+        let Ok(value) = row.get_ref(0) else {
+            continue;
+        };
+        let Ok(Some(data)) = value.as_blob_or_null() else {
+            continue;
+        };
+        if let Some((model, name)) = generation_model(data) {
+            names.entry(model).or_insert(name);
+        }
+    }
+    names
+}
+
+fn generation_model(data: &[u8]) -> Option<(u64, String)> {
+    let chat = Message::parse(data).ok()?.nested(1).ok()?;
+    let name = chat.text(21).or(chat.text(19))?;
+    Some((chat.number(3)?, name.to_owned()))
 }
 
 #[cfg(test)]
@@ -482,25 +450,39 @@ mod tests {
         };
         let data = LocalUsage {
             since: Some(0),
+            failed: false,
             events: vec![
                 event(0, "Gemini 4 Carbon"),
                 event(1, "Gemini 4 Argon (High)"),
                 event(2, "Gemini 4 Carbon"),
                 event(3, "Claude Sonnet 4.6"),
                 event(4, "Gemini Future"),
+                event(5, ""),
             ],
         };
+        assert_eq!(data.coverage(), Ok(0));
         let pools = BTreeMap::from([(Pool::Gemini, 1), (Pool::Argon, 1), (Pool::Partner, 1)]);
-        let gemini = data.measure(Pool::Gemini, &pools, 0, 3).unwrap();
-        assert_eq!((gemini.requests, gemini.tokens), (1, 160));
+        let gemini = data.measure(Pool::Gemini, &pools, 0, 3);
+        assert_eq!((gemini.requests, gemini.tokens, gemini.unknown), (1, 160, 0));
         assert!(!gemini.unpriced);
         assert!((gemini.cost - 0.00061).abs() < 1e-10);
-        assert_eq!(data.measure(Pool::Argon, &pools, 0, 3).unwrap().requests, 1);
-        assert!(data.measure(Pool::Partner, &pools, 0, 3).unwrap().unpriced);
+        assert_eq!(data.measure(Pool::Argon, &pools, 0, 3).requests, 1);
+        assert!(data.measure(Pool::Partner, &pools, 0, 3).unpriced);
         let generic = BTreeMap::from([(Pool::Gemini, 1)]);
-        let mixed = data.measure(Pool::Gemini, &generic, 0, 4).unwrap();
+        let mixed = data.measure(Pool::Gemini, &generic, 0, 4);
         assert_eq!(mixed.requests, 3);
         assert!(mixed.unpriced);
-        assert!(data.measure(Pool::Gemini, &pools, -1, 3).is_none());
+        // A request of an unknown model cannot be assigned to any bucket.
+        let unknown = data.measure(Pool::Gemini, &generic, 4, 5);
+        assert_eq!((unknown.requests, unknown.unknown), (0, 1));
+        let failed = LocalUsage {
+            failed: true,
+            ..LocalUsage::default()
+        };
+        assert_eq!(failed.coverage(), Err(WeeklyPending::ReadFailed));
+        assert_eq!(
+            LocalUsage::default().coverage(),
+            Err(WeeklyPending::UnattributedUsage)
+        );
     }
 }

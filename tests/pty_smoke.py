@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
             "id": "gemini-weekly", "window": "WEEKLY", "remaining_fraction": 0.91,
             "weekly_estimate": {"total_tokens": 52_500_000, "remaining_tokens": 47_775_000,
                                 "total_usd": 130.0, "remaining_usd": 118.3,
-                                "observed_requests": 3, "observed_fraction": 0.06, "confidence": "low"},
+                                "observed_requests": 3, "observed_fraction": 0.06},
         }]}, {"name": "Claude and GPT models", "buckets": [
             {"id": "3p-5h", "remaining_fraction": 0.35}, {"id": "3p-weekly", "remaining_fraction": 0.66},
         ]}], "endpoints": [{"operation": "retrieveUserQuotaSummary", "status": "ok", "detail": "合成查询"}], "probe": None,
@@ -163,11 +163,11 @@ with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
         assert json.loads(store_path.read_text()) == stored, "查看模型列表不应写入账号库"
         start = len(captured)
         os.write(master, b"w")
-        wait_for(lambda: b"130.00" in visible_bytes(start) and b"118.30" in visible_bytes(start),
+        wait_for(lambda: b"$130" in visible_bytes(start) and b"$118" in visible_bytes(start),
                  "周额度显示整周和剩余参考金额")
         assert b"91.0%" in visible_bytes(start), "周额度缺少接口返回的剩余比例"
-        wait_for(lambda: "估算可信度：低".encode() in visible_bytes(start).replace(b" ", b""),
-                 "周额度显示估算可信度")
+        wait_for(lambda: "依据：3次请求".encode() in visible_bytes(start).replace(b" ", b""),
+                 "周额度显示估算依据")
         os.write(master, b"\x1b")
         time.sleep(0.15)
         assert json.loads(store_path.read_text()) == stored, "查看周额度不应写入账号库"

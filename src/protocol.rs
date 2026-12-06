@@ -59,6 +59,11 @@ pub(crate) fn fields(input: &[u8]) -> Result<Vec<Field<'_>>> {
     if input.len() > 8 * 1024 * 1024 {
         bail!("客户端登录记录超出允许大小。");
     }
+    any_fields(input)
+}
+
+/// Splits a message of any size. Conversation records can hold whole prompts.
+pub(crate) fn any_fields(input: &[u8]) -> Result<Vec<Field<'_>>> {
     let mut cursor = 0;
     let mut result = Vec::new();
     while cursor < input.len() {

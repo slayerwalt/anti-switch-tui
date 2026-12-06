@@ -995,11 +995,10 @@ fn weekly_dialog_reads_selected_cached_bucket_and_works_offline() {
     check.groups[0].buckets[0].weekly_estimate = Some(crate::weekly::WeeklyEstimate {
         total_tokens: 52_500_000,
         remaining_tokens: 13_125_000,
-        total_usd: Some(130.0),
-        remaining_usd: Some(32.5),
+        total_usd: Some(132.0),
+        remaining_usd: Some(33.0),
         observed_requests: 3,
         observed_fraction: 0.06,
-        confidence: crate::weekly::WeeklyConfidence::Low,
     });
     app.accounts[0].check = Some(check);
     assert!(app.on_key(key(KeyCode::Char('w'))).is_none());
@@ -1009,14 +1008,13 @@ fn weekly_dialog_reads_selected_cached_bucket_and_works_offline() {
     assert!(title.contains("周额度"));
     for expected in [
         "25.0%",
-        "5250.00 万 Token",
-        "130.00 美元",
-        "32.50 美元",
-        "3 次请求",
-        "估算可信度：低",
+        "整周 ≈ $132 / 52.5M Token",
+        "剩余 ≈ $33 / 13.1M Token",
+        "依据：3 次请求，用掉 6.0%",
     ] {
-        assert!(body.contains(expected));
+        assert!(body.contains(expected), "{body}");
     }
+    assert!(!body.contains("美元") && !body.contains("可信度"));
     assert!(!body.contains("目录快速模型"));
 }
 
